@@ -496,7 +496,7 @@ final class Engine: @unchecked Sendable {
         let done = onCalibrated
         onCalibrated = nil
         snapshots.offer(TrackingSnapshot(hands: hands, face: nil, fps: fps,
-            label: result == nil ? "Calibration saw too small an area. Move your whole hand, not just your fingers." : "Calibrated",
+            label: result == nil ? "Calibration didn't get a usable area. Trace the edge of a comfortable reach with your whole hand." : "Calibrated",
             warning: nil, calibration: result == nil ? .failed : .finished,
             box: pipeline.box, targetName: targetDisplayName), token: uiToken)
         DispatchQueue.main.async {

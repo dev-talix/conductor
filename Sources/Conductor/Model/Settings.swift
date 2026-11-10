@@ -67,11 +67,19 @@ struct Settings: Codable, Equatable, Sendable {
         if pinchEngage > release - Self.minimumPinchGap { pinchEngage = release - Self.minimumPinchGap }
     }
 
-    /// Repairs what a stored copy may get wrong: a pinch gap that's too small, and gesture maps
-    /// saved before newer triggers existed (they get those triggers' defaults).
+    /// The click dead zone's default before recorded clicks showed it turning them into drags.
+    /// The blob stores every key, so a copy saved back then still holds it.
+    static let retiredPinchDeadZone = 0.012
+
+    /// Repairs what a stored copy may get wrong: a pinch gap that's too small, gesture maps
+    /// saved before newer triggers existed (they get those triggers' defaults), a calibrated box
+    /// the hand can't cover (see ControlBox.fitted; the automatic box stands in), and a click dead
+    /// zone still at its retired default.
     func normalized() -> Settings {
         var settings = self
         settings.setPinchEngage(pinchEngage)
+        settings.calibratedBox = calibratedBox.flatMap(ControlBox.fitted)
+        if pinchDeadZone == Self.retiredPinchDeadZone { settings.pinchDeadZone = Settings().pinchDeadZone }
         settings.gestureMap.addMissingTriggers()
         for id in settings.appProfiles.keys { settings.appProfiles[id]?.map.addMissingTriggers() }
         return settings

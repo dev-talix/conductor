@@ -8,6 +8,9 @@ struct PreviewView: View {
     @ObservedObject var state: TrackingState
     @ObservedObject var preferences: Preferences
     let session: AVCaptureSession
+    /// The box is drawn but can't be dragged until this is on. The preview floats over every
+    /// space, and a click-drag that happened to land on it, a pinch included, used to rewrite the box.
+    @State private var editingBox = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -22,7 +25,7 @@ struct PreviewView: View {
         ZStack(alignment: .bottomLeading) {
             CameraLayerView(session: session, hands: state.hands, face: state.face,
                             controlBox: ScreenMapper.visionRect(forViewBox: state.controlBox, mirrored: preferences.settings.mirrored),
-                            onBoxEdited: { preferences.settings.calibratedBox = $0 })
+                            onBoxEdited: editingBox ? { preferences.settings.calibratedBox = $0 } : nil)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 12) {
                     Text(state.gestureLabel).fontWeight(.semibold)
@@ -41,11 +44,14 @@ struct PreviewView: View {
                     }
                 }
                 .font(.system(.body, design: .monospaced))
-                Text(preferences.settings.calibratedBox == nil
-                     ? "The dashed box maps to your screen. Drag it to move, drag a corner to resize."
-                     : "Your box. Drag to move, drag a corner to resize; Settings > Tracking > Use automatic resets it.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.75))
+                HStack(spacing: 8) {
+                    Toggle("Edit box", isOn: $editingBox)
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                    Text(boxCaption)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
             }
             .padding(8)
             .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
@@ -53,6 +59,13 @@ struct PreviewView: View {
         }
         .frame(minWidth: 480, minHeight: 360)
         .aspectRatio(4.0 / 3.0, contentMode: .fit)
+    }
+
+    private var boxCaption: String {
+        if editingBox { return "Drag the box to move it, a corner to resize it. It stays clear of the picture's edges." }
+        return preferences.settings.calibratedBox == nil
+            ? "The dashed box maps to your screen."
+            : "Your box maps to your screen. Settings > Tracking > Use automatic resets it."
     }
 }
 
@@ -118,8 +131,8 @@ private struct CameraLayerView: NSViewRepresentable {
     let hands: [HandPose]
     let face: FacePose?
     let controlBox: CGRect
-    /// Gets the box the user dragged out, in Vision space.
-    let onBoxEdited: (CGRect) -> Void
+    /// Gets the box the user dragged out, in Vision space. Nil while the box is locked.
+    let onBoxEdited: ((CGRect) -> Void)?
 
     func makeNSView(context: Context) -> SkeletonOverlayView {
         let view = SkeletonOverlayView(session: session)
@@ -135,9 +148,10 @@ private struct CameraLayerView: NSViewRepresentable {
     }
 }
 
-/// The camera picture with the hand skeleton, the face, and the control box drawn over it. The box
-/// can be dragged: inside to move it, by a corner to resize it. When the drag ends the box is handed
-/// back in Vision space and saved as the calibrated box.
+/// The camera picture with the hand skeleton, the face, and the control box drawn over it. While
+/// `onBoxEdited` is set the box can be dragged: inside to move it, by a corner to resize it. When
+/// the drag ends the box is handed back in Vision space, fitted inside the margins, and saved as
+/// the calibrated box. A drag out to a box too big to cover is dropped.
 final class SkeletonOverlayView: NSView {
     private let previewLayer: AVCaptureVideoPreviewLayer
     private let skeleton = CAShapeLayer()
@@ -165,7 +179,13 @@ final class SkeletonOverlayView: NSView {
         }
     }
 
-    var onBoxEdited: ((CGRect) -> Void)?
+    var onBoxEdited: ((CGRect) -> Void)? {
+        didSet {
+            guard (onBoxEdited == nil) != (oldValue == nil) else { return }
+            redraw()
+            window?.invalidateCursorRects(for: self)
+        }
+    }
 
     private enum Handle: Equatable {
         case move
@@ -180,6 +200,7 @@ final class SkeletonOverlayView: NSView {
     private static let grabRadius: CGFloat = 14
 
     override func resetCursorRects() {
+        guard onBoxEdited != nil else { return }
         let rect = layerRect(for: controlBox)
         addCursorRect(rect, cursor: .openHand)
         for (dx, dy) in [(rect.minX, rect.minY), (rect.maxX, rect.minY), (rect.minX, rect.maxY), (rect.maxX, rect.maxY)] {
@@ -189,6 +210,7 @@ final class SkeletonOverlayView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard onBoxEdited != nil else { return }
         let p = convert(event.locationInWindow, from: nil)
         let rect = layerRect(for: controlBox)
         for (right, top) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -225,18 +247,15 @@ final class SkeletonOverlayView: NSView {
             redraw()
         }
         guard drag != nil, let rect = liveBox else { return }
-        // Back to Vision space (the capture device's normalized coordinates), clamped to the
-        // frame and to the smallest box calibration itself would accept.
+        // Back to Vision space (the capture device's normalized coordinates), no smaller than the
+        // smallest box calibration itself would accept, and fitted inside the margins.
         let a = previewLayer.captureDevicePointConverted(fromLayerPoint: rect.origin)
         let b = previewLayer.captureDevicePointConverted(fromLayerPoint: CGPoint(x: rect.maxX, y: rect.maxY))
         var vision = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
-            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-        guard !vision.isNull else { return }
         vision.size.width = max(vision.width, Calibration.minimumWidth)
         vision.size.height = max(vision.height, Calibration.minimumHeight)
-        vision.origin.x = min(vision.minX, 1 - vision.width)
-        vision.origin.y = min(vision.minY, 1 - vision.height)
-        onBoxEdited?(vision)
+        guard let fitted = ControlBox.fitted(vision) else { return }
+        onBoxEdited?(fitted)
     }
 
     init(session: AVCaptureSession) {
@@ -333,9 +352,10 @@ final class SkeletonOverlayView: NSView {
             squares.addRect(CGRect(x: x - 4, y: y - 4, width: 8, height: 8))
         }
         handles.path = squares
+        handles.isHidden = onBoxEdited == nil
         // The label sits just inside the top-left corner (layer y grows upward).
         boxLabel.frame = CGRect(x: boxRect.minX + 8, y: boxRect.maxY - 18, width: max(boxRect.width - 16, 0), height: 14)
-        boxLabel.isHidden = boxRect.width < 180
+        boxLabel.isHidden = onBoxEdited == nil || boxRect.width < 180
         faceLines.path = faceShapes
         skeleton.path = bones
         dots.path = points

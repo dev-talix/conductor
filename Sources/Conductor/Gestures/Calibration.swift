@@ -25,11 +25,12 @@ enum Calibration {
 
     /// Box in Vision space (bottom-left origin, un-mirrored) from pointer samples in that space:
     /// the traced extent, with each edge pulled in slightly so the screen edges are reachable
-    /// without straining.
+    /// without straining, kept inside the margins (see ControlBox.fitted). Nil when the trace is
+    /// too small to be a reach or too big to be covered.
     static func box(from points: [CGPoint]) -> CGRect? {
         guard points.count >= minimumSamples, let traced = extent(of: points),
               traced.width >= minimumWidth, traced.height >= minimumHeight else { return nil }
         let inset: CGFloat = 0.01
-        return traced.insetBy(dx: inset, dy: inset)
+        return ControlBox.fitted(traced.insetBy(dx: inset, dy: inset))
     }
 }

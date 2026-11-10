@@ -60,6 +60,21 @@ enum ControlBox {
         return CGRect(x: left, y: top, width: w, height: h)
     }
 
+    /// A hand-drawn or traced box, in Vision space (origin bottom-left, un-mirrored), moved inside
+    /// the margins so every part of it can be reached with the hand still tracked. Nil when it's
+    /// too big to fit: a box the size of the picture puts the screen's edges at the picture's
+    /// edges, where the hand leaves view before the cursor arrives. One saved that way (a stray
+    /// drag in the preview) cost Nikhil control every time he reached for the bottom of the screen.
+    static func fitted(_ box: CGRect) -> CGRect? {
+        // Vision y grows upward, so the bottom margin is the low end.
+        let area = CGRect(x: sideMargin, y: bottomMargin, width: 1 - 2 * sideMargin,
+                          height: 1 - topMargin - bottomMargin)
+        guard box.width > 0, box.height > 0, box.width <= area.width, box.height <= area.height else { return nil }
+        return CGRect(x: box.minX.clamped(to: area.minX...(area.maxX - box.width)),
+                      y: box.minY.clamped(to: area.minY...(area.maxY - box.height)),
+                      width: box.width, height: box.height)
+    }
+
     /// A clamp range that collapses to its lower bound when the box is too big for both margins.
     private static func range(_ low: CGFloat, _ high: CGFloat) -> ClosedRange<CGFloat> {
         high >= low ? low...high : max(0, high)...max(0, high)

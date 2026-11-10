@@ -152,7 +152,7 @@ struct SetupAssistantView: View {
         case .none: return preferences.settings.calibratedBox == nil ? "" : "Calibrated."
         case .running(let seconds): return "Trace your reach… \(seconds)s"
         case .finished: return "Calibrated."
-        case .failed: return "Saw too small an area. Try again moving your whole hand, not just your fingers."
+        case .failed: return "Didn't get a usable area. Try again, tracing the edge of a comfortable reach with your whole hand."
         }
     }
 

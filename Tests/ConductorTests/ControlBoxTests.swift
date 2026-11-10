@@ -108,4 +108,29 @@ final class DisplayLayoutTests: XCTestCase {
         let gone = CameraPlacement(displayUUID: "unplugged", x: 0.25)
         XCTAssertEqual(CameraPlacement.resolve(gone, displays: displays, builtInCamera: false)?.display.uuid, "a")
     }
+
+    // MARK: Fitting a drawn or traced box
+
+    func testABoxInsideTheMarginsIsKept() {
+        let box = CGRect(x: 0.3, y: 0.25, width: 0.4, height: 0.35)
+        XCTAssertEqual(ControlBox.fitted(box), box)
+    }
+
+    func testABoxPastAnEdgeIsMovedInsideTheMargins() throws {
+        // Vision space: y 0 is the bottom of the picture, where the wrist needs the most room.
+        let low = try XCTUnwrap(ControlBox.fitted(CGRect(x: 0, y: 0, width: 0.4, height: 0.3)))
+        XCTAssertEqual(low.minX, ControlBox.sideMargin, accuracy: 1e-9)
+        XCTAssertEqual(low.minY, ControlBox.bottomMargin, accuracy: 1e-9)
+        XCTAssertEqual(low.size, CGSize(width: 0.4, height: 0.3))
+        let high = try XCTUnwrap(ControlBox.fitted(CGRect(x: 0.7, y: 0.8, width: 0.4, height: 0.3)))
+        XCTAssertEqual(high.maxX, 1 - ControlBox.sideMargin, accuracy: 1e-9)
+        XCTAssertEqual(high.maxY, 1 - ControlBox.topMargin, accuracy: 1e-9)
+    }
+
+    func testABoxTooBigToCoverIsRefused() {
+        // The two boxes Nikhil's preferences held, from drags in the preview.
+        XCTAssertNil(ControlBox.fitted(CGRect(x: 0, y: 0, width: 1, height: 1)))
+        XCTAssertNil(ControlBox.fitted(CGRect(x: 0, y: 0, width: 0.4674743652343749, height: 1)))
+        XCTAssertNil(ControlBox.fitted(CGRect(x: 0.2, y: 0.2, width: 0, height: 0.3)))
+    }
 }
