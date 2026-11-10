@@ -138,7 +138,8 @@ struct Settings: Codable, Equatable, Sendable {
 
     /// How a held scroll trigger (fist, two fingers) turns the hand into scrolling.
     enum ScrollStyle: String, CaseIterable, Identifiable, Codable, Sendable {
-        /// Hold the hand above or below where the trigger engaged; farther is faster. Letting go stops.
+        /// Hold the hand above or below where the trigger engaged; farther is faster. Letting go
+        /// stops, unless the hold was long enough to cruise (see ScrollPolicy).
         case lever
         /// The page follows the hand's travel, and a flick can coast.
         case travel

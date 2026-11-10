@@ -127,6 +127,15 @@ final class DisplayLayoutTests: XCTestCase {
         XCTAssertEqual(high.maxY, 1 - ControlBox.topMargin, accuracy: 1e-9)
     }
 
+    func testABoxTheSizeOfTheAreaSurvivesARoundTripThroughThePreview() throws {
+        let area = CGRect(x: ControlBox.sideMargin, y: ControlBox.bottomMargin,
+                          width: 1 - 2 * ControlBox.sideMargin, height: 1 - ControlBox.topMargin - ControlBox.bottomMargin)
+        let grown = CGRect(x: area.minX, y: area.minY, width: area.width + 1e-9, height: area.height + 1e-9)
+        let fitted = try XCTUnwrap(ControlBox.fitted(grown))
+        XCTAssertEqual(fitted.width, area.width)
+        XCTAssertEqual(fitted.height, area.height)
+    }
+
     func testABoxTooBigToCoverIsRefused() {
         // The two boxes Nikhil's preferences held, from drags in the preview.
         XCTAssertNil(ControlBox.fitted(CGRect(x: 0, y: 0, width: 1, height: 1)))

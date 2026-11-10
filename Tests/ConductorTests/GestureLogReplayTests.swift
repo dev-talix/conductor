@@ -62,7 +62,8 @@ final class GestureLogReplayTests: XCTestCase {
             let out = recognizer.update(hands: frame.hands, at: frame.time)
             var happened: [String] = []
             let wasCruising = scroll.cruising
-            _ = scroll.pixels(for: out, paused: recognizer.isPaused, at: frame.time)
+            let handOpen = GestureRecognizer.primaryHand(frame.hands, prefer: config.mainHand)?.fingersOpen ?? false
+            _ = scroll.pixels(for: out, paused: recognizer.isPaused, handOpen: handOpen, at: frame.time)
             if scroll.cruising != wasCruising { happened.append(scroll.cruising ? "cruise on" : "cruise off") }
             for action in out.actions {
                 switch action {

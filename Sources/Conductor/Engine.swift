@@ -587,7 +587,8 @@ final class Engine: @unchecked Sendable {
         if lastHandTime == 0 || !hands.isEmpty { lastHandTime = now }
         let primary = GestureRecognizer.primaryHand(hands, prefer: prefs.mainHand)
         if let primary {
-            let values = primary.confidence.values
+            // A carried wrist (confidence 0) isn't a reading, so it doesn't count against the hand.
+            let values = primary.confidence.values.filter { $0 > 0 }
             if !values.isEmpty { quality.addConfidence(Double(values.reduce(0, +)) / Double(values.count)) }
         } else {
             quality.handLost()

@@ -222,12 +222,15 @@ struct FramePipeline {
         }
         for action in recognized.actions { commands += self.commands(for: action) }
         // The recognizer reports .idle while paused once the hand is gone, so the pause goes in too.
-        if let dy = scroll.pixels(for: recognized, paused: recognizer.isPaused, at: time) {
-            commands.append(.scroll(dy: dy, flags: []))
-        }
+        let handOpen = GestureRecognizer.primaryHand(hands, prefer: prefs.mainHand)?.fingersOpen ?? false
+        let scrolled = scroll.pixels(for: recognized, paused: recognizer.isPaused, handOpen: handOpen, at: time)
+        if let scrolled { commands.append(.scroll(dy: scrolled, flags: [])) }
         // The cruise is the policy's, so the label and the ring hear about it here.
         if scroll.cruising {
             recognized.label = recognized.mode == .idle ? "Cruising: raise your hand to stop" : "Cruising: make a fist to stop"
+            recognized.feedback.cruising = true
+            // A negative wheel moves the content up, which is scrolling down the page.
+            recognized.feedback.scrollDirection = scrolled.map { $0 < 0 ? 1 : -1 } ?? 0
         } else if scroll.cruiseArmed, recognized.mode == .scroll {
             recognized.label += ". Open your hand to keep scrolling"
             recognized.feedback.cruiseReady = true

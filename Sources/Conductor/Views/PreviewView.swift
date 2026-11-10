@@ -19,6 +19,9 @@ struct PreviewView: View {
                 .frame(width: 260)
         }
         .frame(minWidth: 740, minHeight: 360)
+        // The preview window is kept for the life of the app, so closing it has to lock the box
+        // again or it would still be unlocked days later. Any window closing will do.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in editingBox = false }
     }
 
     private var camera: some View {

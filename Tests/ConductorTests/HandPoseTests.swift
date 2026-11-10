@@ -98,6 +98,27 @@ final class HandPoseTests: XCTestCase {
     }
 }
 
+final class FingersOpenTests: XCTestCase {
+    func testAnOpenHandHasItsFingersOpenWhereverTheThumbIs() {
+        XCTAssertTrue(PoseFixtures.openHand().fingersOpen)
+        XCTAssertTrue(PoseFixtures.pinched().fingersOpen, "only the four fingers are asked about")
+    }
+
+    func testAFistOrACurledFingerIsNotOpen() {
+        XCTAssertFalse(PoseFixtures.fist().fingersOpen)
+        XCTAssertFalse(PoseFixtures.twoFingers().fingersOpen)
+    }
+
+    func testAPartialHandIsNeverOpen() {
+        var missing = PoseFixtures.openHand()
+        missing.joints[.ringTip] = nil
+        XCTAssertFalse(missing.fingersOpen, "a missing joint isn't an unfolded finger")
+        var carried = PoseFixtures.openHand()
+        carried.confidence[.wrist] = 0
+        XCTAssertFalse(carried.fingersOpen, "curl is measured from the wrist, and this one was carried")
+    }
+}
+
 final class OpenHandThumbTests: XCTestCase {
     /// `openHand()` with the thumb tip placed `scales` hand scales from the index knuckle.
     private func hand(thumbOut scales: CGFloat) -> HandPose {

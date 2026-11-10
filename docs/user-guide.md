@@ -16,8 +16,8 @@ Show Preview starts the camera and shows the hand landmarks Vision found, plus a
 that box is the part of the frame that maps to your whole screen. Turn on Edit box under the
 picture to change it: drag the box to move it, or drag a corner to resize it. The result is saved
 as your box, the same as a calibration, and Settings > Tracking > Use automatic goes back to the
-automatic layout. The box stays locked otherwise, so a stray click-drag on the preview can't
-change it. It also has to stay clear of the picture's edges, with the most room at the bottom:
+automatic layout. The box stays locked otherwise, and locks again when the window closes, so a
+stray click-drag on the preview can't change it. It also has to stay clear of the picture's edges, with the most room at the bottom:
 a box that reaches them puts the edges of your screen where your hand leaves the camera's view,
 so a drag or a calibration that would make one isn't saved. Beside the camera, a
 panel lists every bound gesture with its picture and action. The one your hand is making lights
@@ -97,7 +97,8 @@ For reading, you don't have to keep the fist held. Scroll one way for five secon
 turns green: open your hand now and the page keeps moving at the speed you were holding, so you can
 rest your hand, in view or out of it. That is a cruise. Make a fist to stop it (the page then
 follows the fist again, starting from rest), or click, or raise your hand after it has been out of
-view for a second. To stop without a cruise, bring your hand back to where the scroll started
+view for a couple of seconds. The ring stays green with its arrow for as long as the page cruises,
+and a cruise ends by itself after ten minutes. To stop without a cruise, bring your hand back to where the scroll started
 before you open it, or lower it out of view still closed. Settings > Tracking > Keep scrolling
 after you let go turns cruising off. The cursor holds still
 in the two-finger pose, and a quick sideways flick in it swipes. Rest the hand briefly before the

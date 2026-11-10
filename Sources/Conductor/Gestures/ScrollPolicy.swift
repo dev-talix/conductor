@@ -5,7 +5,8 @@ import Foundation
 /// after the hand lets go: a flick coasts and slows to a stop like a trackpad, and a lever held
 /// steady long enough cruises at its speed. One owner for live scrolling, the lever's rate,
 /// coasting, cruising, and everything that ends them: a click, another gesture, a pause, leaving
-/// scroll mode, a stall. It decides all of that from the recognizer's output alone.
+/// scroll mode, a stall. It decides all of that from the recognizer's output, plus whether the
+/// hand is plainly open, which a cruise waits to see before it starts.
 struct ScrollPolicy {
     /// User speed multiplier.
     private(set) var gain: CGFloat = 1
@@ -47,9 +48,17 @@ struct ScrollPolicy {
     /// read 0.58 of their steady speed or more over their last three frames.
     static let cruiseKeeps: CGFloat = 0.5
     static let cruiseEnding: TimeInterval = 0.1
-    /// A hand back in view after this long away stops a cruise. Shorter, and the flicker of a hand
-    /// being lowered out of the picture would stop the cruise it just started.
+    /// A hand back in view this long after the recognizer gave it up for gone stops a cruise.
+    /// Shorter, and the flicker of a hand being lowered out of the picture would stop the cruise
+    /// it just started.
     static let cruiseReturn: TimeInterval = 1
+    /// After the lever lets go, the hand has this long to show four open fingers for the cruise
+    /// to start. The frame a fist ends on isn't proof it opened: a fist sinking out of the
+    /// picture loses a fingertip first and stops reading as a fist, and so does one whose
+    /// binding an app switch just took away.
+    static let cruiseOpenWithin: TimeInterval = 0.3
+    /// A cruise ends by itself after this long, so one nobody is watching doesn't run all day.
+    static let cruiseLongest: TimeInterval = 600
 
     private var recent: [CGFloat] = []
     /// Pixels per reference frame while coasting.
@@ -65,9 +74,13 @@ struct ScrollPolicy {
     private var runSpeeds: [(time: TimeInterval, speed: CGFloat)] = []
     /// Since when no hand has been in view.
     private var goneSince: TimeInterval?
+    /// A cruise waiting to see the hand open (see `cruiseOpenWithin`), at this speed.
+    private var pendingCruise: (velocity: CGFloat, until: TimeInterval)?
     /// The page is moving at `velocity` with nothing holding it, and doesn't slow down.
     private(set) var cruising = false
-    /// The lever has run long enough that opening the hand now would cruise.
+    private var cruiseSince: TimeInterval = 0
+    /// The lever has run long enough that opening the hand would cruise, if it's still off
+    /// centre when it does.
     private(set) var cruiseArmed = false
 
     /// Takes new settings. Turning momentum off ends a coast in progress. Nothing else resets:
@@ -80,8 +93,9 @@ struct ScrollPolicy {
     }
 
     /// Pixels to post this frame, or nil. `paused` is whether tracking is paused, which the output
-    /// doesn't show once the hand is gone.
-    mutating func pixels(for recognized: GestureRecognizer.Output, paused: Bool, at time: TimeInterval) -> Int32? {
+    /// doesn't show once the hand is gone. `handOpen` is HandPose.fingersOpen for the hand in control.
+    mutating func pixels(for recognized: GestureRecognizer.Output, paused: Bool, handOpen: Bool = false,
+                         at time: TimeInterval) -> Int32? {
         let inScrollMode = recognized.mode == .scrollMode
         let scrolling = recognized.mode == .scroll || inScrollMode
         var travel: CGFloat?
@@ -99,14 +113,16 @@ struct ScrollPolicy {
             lastTime = time
         }
         // A click, a new gesture, or a pause stops a coast or a cruise. Scroll mode never coasts:
-        // the page stops when it ends, hand or not. A hand raised again stops a cruise it walked
-        // away from, whatever shape it's in: with control handed back, a fist alone would do nothing.
+        // the page stops when it ends, hand or not, and switching into it stops a cruise. A hand
+        // raised again stops a cruise it walked away from, whatever shape it's in, and so does
+        // any hand once control has been handed back: there a fist alone would do nothing.
         let returned = recognized.mode != .idle && (goneSince.map { time - $0 >= Self.cruiseReturn } ?? false)
         goneSince = recognized.mode == .idle ? goneSince ?? time : nil
         let interrupted = paused || [.drag, .zoom, .paused].contains(recognized.mode)
             || recognized.actions.contains(where: Self.endsCoast)
             || (wasScrollMode && !inScrollMode)
-            || (cruising && returned)
+            || (cruising && (returned || inScrollMode || recognized.mode == .waiting
+                             || time - cruiseSince > Self.cruiseLongest))
         if interrupted {
             stop()
             return nil
@@ -118,6 +134,7 @@ struct ScrollPolicy {
             velocity = 0
             recent.removeAll()
             cruising = false
+            pendingCruise = nil
             lastLeverTime = time
             // Scroll mode never keeps going on its own, so only a held trigger's lever counts.
             if inScrollMode { endRun() } else { trackRun(lever, at: time) }
@@ -128,6 +145,8 @@ struct ScrollPolicy {
         if let travel {
             let live = pixels(forTravel: travel)
             cruising = false
+            pendingCruise = nil
+            endRun()
             velocity = 0
             // Kept per reference frame, so a faster camera doesn't read as a slower flick.
             recent.append(live * CGFloat(Self.referenceFrame / max(dt, 0.001)))
@@ -138,9 +157,21 @@ struct ScrollPolicy {
             // An opened hand, still in view, is the one way into a cruise. A hand that leaves the
             // picture mid-scroll stops the page: half the fists that dropped out in recorded
             // logs read level to their last frame, so sinking can't be told from vanishing.
-            if recognized.mode == .point { startCruise() }
+            if recognized.mode == .point, let speed = cruiseSpeed() {
+                pendingCruise = (speed, time + Self.cruiseOpenWithin)
+            }
             endRun()
             if momentum { release() } else { recent.removeAll() }
+        }
+        if let pending = pendingCruise {
+            if recognized.mode != .point || time > pending.until {
+                pendingCruise = nil
+            } else if handOpen {
+                pendingCruise = nil
+                velocity = pending.velocity
+                cruising = true
+                cruiseSince = time
+            }
         }
         if cruising { return Self.wheel(velocity * CGFloat(dt / Self.referenceFrame)) }
         guard !scrolling, abs(velocity) >= Self.stopBelow else {
@@ -158,6 +189,7 @@ struct ScrollPolicy {
         recent.removeAll()
         lastLeverTime = nil
         cruising = false
+        pendingCruise = nil
         endRun()
     }
 
@@ -178,16 +210,15 @@ struct ScrollPolicy {
         cruiseArmed = time - run.since >= Self.cruiseAfter
     }
 
-    /// The lever let go. If its run was long enough and it was still going, the page carries on
-    /// at the run's steady speed.
-    private mutating func startCruise() {
-        guard cruiseArmed, let last = runSpeeds.last?.time else { return }
+    /// The speed a cruise would run at now the lever has let go, in pixels per reference frame:
+    /// the run's steady speed, if the run was long enough and was still going. Nil otherwise.
+    private func cruiseSpeed() -> CGFloat? {
+        guard cruiseArmed, let last = runSpeeds.last?.time else { return nil }
         func average(_ speeds: [CGFloat]) -> CGFloat { speeds.isEmpty ? 0 : speeds.reduce(0, +) / CGFloat(speeds.count) }
         let steady = average(runSpeeds.filter { last - $0.time >= Self.cruiseSkip }.map(\.speed))
         let ending = average(runSpeeds.filter { last - $0.time < Self.cruiseEnding }.map(\.speed))
-        guard abs(steady * CGFloat(Self.referenceFrame)) >= Self.stopBelow, ending / steady >= Self.cruiseKeeps else { return }
-        velocity = steady * CGFloat(Self.referenceFrame)
-        cruising = true
+        guard abs(steady * CGFloat(Self.referenceFrame)) >= Self.stopBelow, ending / steady >= Self.cruiseKeeps else { return nil }
+        return steady * CGFloat(Self.referenceFrame)
     }
 
     private mutating func endRun() {

@@ -73,9 +73,10 @@ final class CursorRing {
     }
 
     private func update(feedback: GestureRecognizer.Feedback, mode: GestureRecognizer.Mode, visible: Bool) {
-        let scrolling = mode == .scrollMode || mode == .scroll
+        // A cruise keeps the ring up with no hand in view: it's the one sign the page is being scrolled.
+        let scrolling = mode == .scrollMode || mode == .scroll || feedback.cruising
         let (progress, color): (CGFloat, NSColor) = {
-            if scrolling { return (1, feedback.cruiseReady ? Self.cruiseColor : Self.scrollColor) }
+            if scrolling { return (1, feedback.cruiseReady || feedback.cruising ? Self.cruiseColor : Self.scrollColor) }
             if mode == .waiting { return (feedback.ready, .systemGreen) }
             if feedback.point > 0.02 { return (feedback.point, .systemIndigo) }
             if feedback.dwell > 0.02 { return (feedback.dwell, .systemOrange) }
@@ -97,7 +98,7 @@ final class CursorRing {
     }
 
     private static let scrollColor = NSColor.systemPurple
-    /// The scroll ring once letting go would keep the page moving.
+    /// The scroll ring once opening the hand would keep the page moving, and while it does.
     private static let cruiseColor = NSColor.systemGreen
 
     /// A chevron pointing the way the page scrolls, a short bar at rest, or nothing outside scroll mode.

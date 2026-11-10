@@ -253,10 +253,10 @@ final class ScrollPolicyTests: XCTestCase {
     /// One frame of recognizer output.
     @discardableResult
     private func frame(_ mode: GestureRecognizer.Mode, _ actions: [Action] = [], paused: Bool = false,
-                       dt: TimeInterval? = nil) -> Int32? {
+                       handOpen: Bool = true, dt: TimeInterval? = nil) -> Int32? {
         let out = GestureRecognizer.Output(mode: mode, pointer: nil, actions: actions, label: "")
         defer { t += dt ?? self.dt }
-        return p.pixels(for: out, paused: paused, at: t)
+        return p.pixels(for: out, paused: paused, handOpen: handOpen, at: t)
     }
 
     /// Frames until a coast would have ended. Returns the pixels posted.
@@ -488,6 +488,50 @@ final class ScrollPolicyTests: XCTestCase {
         hold(2, offset: -0.03)
         XCTAssertTrue(p.cruiseArmed)
         XCTAssertEqual(frame(.point), 16, "and cruises the way it was last going")
+    }
+
+    func testTheCruiseWaitsToSeeTheHandOpen() {
+        hold(6)
+        // The fist stopped reading (a fingertip dropped out) but nothing shows an open hand.
+        XCTAssertNil(frame(.point, handOpen: false))
+        XCTAssertNil(frame(.point, handOpen: false))
+        XCTAssertEqual(frame(.point), -16, "open within the wait: the cruise starts")
+        p = ScrollPolicy()
+        hold(6)
+        for _ in 0..<12 { XCTAssertNil(frame(.point, handOpen: false)) }
+        XCTAssertEqual(coast(), [], "never seen open in time: the page stays stopped")
+    }
+
+    func testSwitchingIntoScrollModeStopsTheCruise() {
+        hold(6)
+        XCTAssertNotNil(frame(.point))
+        XCTAssertNil(frame(.scrollMode))
+        XCTAssertFalse(p.cruising)
+        XCTAssertEqual(coast(.scrollMode), [])
+    }
+
+    func testAnyHandStopsTheCruiseOnceControlIsHandedBack() {
+        hold(6)
+        XCTAssertNotNil(frame(.point))
+        // At a low frame rate control can be gone before the hand has been away `cruiseReturn`.
+        for _ in 0..<5 { XCTAssertNotNil(frame(.idle)) }
+        XCTAssertNil(frame(.waiting))
+        XCTAssertFalse(p.cruising)
+    }
+
+    func testACruiseEndsByItselfEventually() {
+        hold(6)
+        XCTAssertNotNil(frame(.point))
+        XCTAssertNotNil(frame(.idle, dt: ScrollPolicy.cruiseLongest))
+        XCTAssertNil(frame(.idle))
+        XCTAssertFalse(p.cruising)
+    }
+
+    func testSwitchingScrollStyleMidHoldCannotCruise() {
+        hold(6)
+        for _ in 0..<4 { frame(.scroll, [.scrollTravel(dy: 0.0001)]) }
+        XCTAssertFalse(p.cruiseArmed)
+        XCTAssertEqual(coast(), [])
     }
 
     func testAFistStopsTheCruiseAndTheLeverStartsFromRest() {

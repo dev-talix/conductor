@@ -129,6 +129,8 @@ final class FramePipelineTests: XCTestCase {
         XCTAssertEqual(scrolls.count, 60, "the page keeps moving with the hand open")
         XCTAssertTrue(scrolls.allSatisfy { abs($0 - held) <= 1 }, "at the speed it was held at")
         XCTAssertEqual(last?.recognized.label, "Cruising: make a fist to stop")
+        XCTAssertEqual(last?.recognized.feedback.cruising, true, "the ring stays up")
+        XCTAssertEqual(last?.recognized.feedback.scrollDirection, 1, "pointing down the page")
         XCTAssertTrue(pipeline.isCruising)
         // The hand rests out of view and the page goes on.
         commands = []
@@ -140,6 +142,38 @@ final class FramePipelineTests: XCTestCase {
         commands = []
         frame([PoseFixtures.fist(at: raised)], count: 10)
         XCTAssertEqual(scrolls, [])
+        XCTAssertFalse(pipeline.isCruising)
+    }
+
+    func testAFistThatLosesAFingertipOnItsWayOutDoesNotCruise() {
+        let raised = CGPoint(x: 0.5, y: 0.36)
+        frame([PoseFixtures.openHand()])
+        frame([PoseFixtures.fist()], count: 2)
+        frame([PoseFixtures.fist(at: raised)], count: 180)
+        XCTAssertEqual(last?.recognized.feedback.cruiseReady, true)
+        // Vision loses the index tip, so the hand stops reading as a fist, and then it's gone.
+        var partial = PoseFixtures.fist(at: raised)
+        partial.joints[.indexTip] = nil
+        commands = []
+        frame([partial], count: 3)
+        frame([], count: 60)
+        XCTAssertEqual(scrolls, [])
+        XCTAssertFalse(pipeline.isCruising)
+    }
+
+    func testAnAppSwitchThatUnbindsTheHeldFistDoesNotCruise() {
+        let raised = CGPoint(x: 0.5, y: 0.36)
+        frame([PoseFixtures.openHand()])
+        frame([PoseFixtures.fist()], count: 2)
+        frame([PoseFixtures.fist(at: raised)], count: 180)
+        var unbound = GestureMap.standard
+        unbound[.fist] = .none
+        var settings = Settings()
+        settings.requireReadyPose = false
+        _ = pipeline.apply(settings, map: unbound, displays: [screen], cameraMount: nil)
+        commands = []
+        frame([PoseFixtures.fist(at: raised)], count: 60)
+        XCTAssertEqual(scrolls, [], "the fist is still closed: nothing opened, nothing cruises")
         XCTAssertFalse(pipeline.isCruising)
     }
 

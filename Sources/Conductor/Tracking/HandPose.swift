@@ -148,6 +148,18 @@ struct HandPose: Equatable {
         return thumbOut > Self.openHandThumbOut && thumbToIndex > 0.6
     }
 
+    /// All four fingers found and none of them curled, on a hand whose wrist the camera saw this
+    /// frame. Looser than `isOpenHand` (the thumb can be anywhere, the fingers only have to be
+    /// unfolded) but it can't be read off a partial hand, where a missing joint makes a finger
+    /// "not curled". A cruise waits for it, to know a fist opened and didn't just stop reading.
+    var fingersOpen: Bool {
+        let fingers: [(HandJoint, HandJoint)] = [
+            (.indexTip, .indexPIP), (.middleTip, .middlePIP), (.ringTip, .ringPIP), (.littleTip, .littlePIP),
+        ]
+        return (confidence[.wrist] ?? 0) > 0
+            && fingers.allSatisfy { self[$0.0] != nil && self[$0.1] != nil && !isCurled($0.0, $0.1) }
+    }
+
     /// Thumb tip to index knuckle, in hand scales, past which the thumb counts as out for the open
     /// hand. Nikhil's flat hand measures a median of 0.41 to 0.43 with a quarter of frames under
     /// 0.35. At 0.5 the ready pose passed one frame in five and taking control took up to 21

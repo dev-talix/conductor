@@ -72,6 +72,8 @@ struct GestureRecognizer {
         /// A held scroll has run long enough that letting go keeps the page moving. Set by the
         /// frame pipeline, which owns the scroll policy.
         var cruiseReady = false
+        /// The page is cruising: scrolling on its own after the hand let go.
+        var cruising = false
     }
 
     struct Output {
