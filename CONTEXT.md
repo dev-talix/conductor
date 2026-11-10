@@ -45,7 +45,7 @@ A state in which input is suppressed while the camera keeps running, entered and
 _Avoid_: stop (that is the camera turning off), tracking off
 
 **Control box**:
-The part of the camera frame that maps onto the screen. Automatic from screen layout, camera position, and how big the hand looks (how far away the user sits), or measured by calibration.
+The part of the camera frame that maps onto the screen. Automatic from screen layout, camera position, and how big the hand looks (how far away the user sits), or measured by calibration or drawn in the preview. A measured or drawn box has to fit inside the frame's margins.
 _Avoid_: active area, region of interest
 
 **Calibration**:
@@ -85,7 +85,7 @@ The cursor's movement between two of the pipeline's positions, spread over the f
 _Avoid_: interpolation, animation, easing
 
 **Scroll policy**:
-The rules that turn what a scroll trigger measured (palm travel, or the lever's offset from neutral) into wheel pixels. They set the lever's rate, keep a flick coasting, and decide what ends a coast.
+The rules that turn what a scroll trigger measured (palm travel, or the lever's offset from neutral) into wheel pixels. They set the lever's rate, keep a flick coasting, start a cruise, and decide what ends either.
 _Avoid_: momentum scroller, inertia
 
 **Scroll lever**:
@@ -103,6 +103,14 @@ _Avoid_: center, origin
 **Momentum**:
 Scrolling that continues after the hand lets go mid-flick and slows to a stop.
 _Avoid_: inertia, kinetic scrolling
+
+**Cruise**:
+Scrolling that continues at a steady speed after a held scroll lever, run one way long enough to arm it, lets go by opening the hand. It doesn't slow down; a fist, a click, a pause, or a hand raised after time away ends it.
+_Avoid_: auto-scroll, cruise control, momentum (that slows to a stop)
+
+**Carried wrist**:
+A wrist Vision lost off the edge of the picture, put back where it last sat from the index knuckle so the hand pose stays usable for a short while. Logged with confidence 0.
+_Avoid_: estimated wrist, predicted wrist
 
 **Stall**:
 The camera not delivering frames for a second while tracking is on. Releases held input without giving up control.

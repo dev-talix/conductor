@@ -284,6 +284,13 @@ queue delay. Camera drop notes include the capture reason. Periodic writer notes
 encoding and write times, queue backlog, and drop/failure counts. These measurements locate delays
 but do not by themselves establish a speedup.
 
+`HandTracker` passes hands through `WristCarry`, which puts back a wrist that has left the picture
+at its last offset from the index knuckle for up to two seconds, with confidence 0, so logs show
+which wrists were carried. `ControlBox.fitted` is the one rule for a drawn, traced or stored box:
+inside the margins, or refused. `ScrollPolicy` owns the cruise next to the coast: a lever run
+arms it, an opened hand starts it, and the replay test prints `cruise on` and `cruise off` for a
+log. `ScrollPolicyTests` covers arming, the release speed, and each way a cruise ends.
+
 `HandPose` supplies the geometry. Regression tests for the October 6 recordings are in
 `PinchRobustnessTests`, `SwipeTests`, and `ScrollModeTests`: a folded thumb must not start push-to-talk
 while two fingers are forming, short horizontal flicks must swipe without vertical drift doing so,
