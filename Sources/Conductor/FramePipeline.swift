@@ -173,7 +173,7 @@ struct FramePipeline {
             }
         }
         let reacquired = wasIdle && !hands.isEmpty
-        let recognized = recognizer.update(hands: hands, at: time)
+        var recognized = recognizer.update(hands: hands, at: time)
         wasIdle = recognized.mode == .idle
         measureReach(hands, recognized: recognized, reacquired: reacquired)
         // Before the pointer maps, so this frame's cursor already lands on the new display.
@@ -225,8 +225,19 @@ struct FramePipeline {
         if let dy = scroll.pixels(for: recognized, paused: recognizer.isPaused, at: time) {
             commands.append(.scroll(dy: dy, flags: []))
         }
+        // The cruise is the policy's, so the label and the ring hear about it here.
+        if scroll.cruising {
+            recognized.label = recognized.mode == .idle ? "Cruising: raise your hand to stop" : "Cruising: make a fist to stop"
+        } else if scroll.cruiseArmed, recognized.mode == .scroll {
+            recognized.label += ". Open your hand to keep scrolling"
+            recognized.feedback.cruiseReady = true
+        }
         return Output(recognized: recognized, cursor: cursor, commands: commands)
     }
+
+    /// The page is scrolling on its own (see ScrollPolicy). The Engine keeps frames coming at the
+    /// full rate while it does.
+    var isCruising: Bool { scroll.cruising }
 
     /// The click dead zone, for the cursor. The recognizer pins the pointer when a button goes
     /// down, but smoothing still trails the hand, so the cursor used to creep on toward it by 10 to

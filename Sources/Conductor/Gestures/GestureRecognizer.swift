@@ -69,6 +69,9 @@ struct GestureRecognizer {
         var scrollDirection = 0
         /// How far along the pointing sign's hold is. 1 while the sign is held after firing.
         var point: CGFloat = 0
+        /// A held scroll has run long enough that letting go keeps the page moving. Set by the
+        /// frame pipeline, which owns the scroll policy.
+        var cruiseReady = false
     }
 
     struct Output {

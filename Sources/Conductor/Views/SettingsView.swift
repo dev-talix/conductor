@@ -49,10 +49,10 @@ struct TrackingSettingsView: View {
                 Picker("Scroll by", selection: $preferences.settings.scrollStyle) {
                     ForEach(Preferences.ScrollStyle.allCases) { Text($0.title).tag($0) }
                 }
-                Caption("Hold your hand off centre: make a fist (or raise two fingers), then hold your hand above where it was to scroll down the page, or below to scroll up. Farther is faster, and letting go stops. Nothing moves when you bring your hand back. Move your hand: the page follows your hand instead, like a trackpad, and a flick can coast.")
+                Caption("Hold your hand off centre: make a fist (or raise two fingers), then hold your hand above where it was to scroll down the page, or below to scroll up. Farther is faster, and letting go stops. Nothing moves when you bring your hand back. Move your hand: the page follows your hand instead, like a trackpad.")
                 SettingSlider(title: "Scroll speed", value: $preferences.settings.scrollGain, range: 0.2...3.0, format: "%.1fx")
-                Toggle("Keep scrolling after a flick", isOn: $preferences.settings.momentumScroll)
-                    .disabled(preferences.settings.scrollStyle != .travel)
+                Toggle("Keep scrolling after you let go", isOn: $preferences.settings.momentumScroll)
+                Caption("Hold your hand off centre: after 5 seconds scrolling one way the ring turns green, and opening your hand then keeps the page moving at that speed so you can rest it. Make a fist, click, or raise your hand again to stop. Bring your hand back to where it started before letting go and the page stops. Move your hand: a flick coasts and slows to a stop.")
             }
             Section("Zoom") {
                 Picker("Send zoom as", selection: $preferences.settings.zoomWithKeys) {

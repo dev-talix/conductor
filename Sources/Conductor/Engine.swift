@@ -568,7 +568,8 @@ final class Engine: @unchecked Sendable {
         lastFrameTime = now
         frameCount += 1
         if frameCount % 30 == 0 { logTiming() }
-        let idle = prefs.powerSaving && lastHandTime > 0 && now - lastHandTime > Self.idleAfter
+        // A cruise scrolls from these frames, so it keeps them coming at the full rate.
+        let idle = prefs.powerSaving && lastHandTime > 0 && now - lastHandTime > Self.idleAfter && !pipeline.isCruising
         if idle, frameCount % Self.idleStride != 0 { return }
         if let gestureLog, Date().timeIntervalSince(gestureLog.started) > Self.logRotateAfter {
             closeLog()

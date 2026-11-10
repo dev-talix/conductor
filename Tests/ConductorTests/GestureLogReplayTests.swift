@@ -35,8 +35,8 @@ final class GestureLogReplayTests: XCTestCase {
     }
 
     /// Runs a real log through the recognizer with the standard bindings plus crossed fingers on
-    /// scroll mode and the ready pose off, and prints every swipe, scroll-mode switch and display
-    /// switch with the time and the label the app showed. For checking a threshold change against
+    /// scroll mode and the ready pose off, and prints every swipe, scroll-mode switch, display
+    /// switch and cruise with the time and the label the app showed. For checking a threshold change against
     /// recordings: CONDUCTOR_GESTURE_LOG=~/Library/Logs/Conductor/gestures-....jsonl swift test
     /// --filter GestureLogReplayTests/testARealLogReplaysThroughTheRecognizer
     func testARealLogReplaysThroughTheRecognizer() throws {
@@ -54,11 +54,16 @@ final class GestureLogReplayTests: XCTestCase {
         var config = GestureRecognizer.Config()
         config.requireReadyPose = false
         var recognizer = GestureRecognizer(config: config, map: map)
+        // The scroll policy runs too, so the log shows where a held scroll would have cruised.
+        var scroll = ScrollPolicy()
         var counts: [String: Int] = [:]
         let start = frames.first?.time ?? 0
         for frame in frames {
             let out = recognizer.update(hands: frame.hands, at: frame.time)
             var happened: [String] = []
+            let wasCruising = scroll.cruising
+            _ = scroll.pixels(for: out, paused: recognizer.isPaused, at: frame.time)
+            if scroll.cruising != wasCruising { happened.append(scroll.cruising ? "cruise on" : "cruise off") }
             for action in out.actions {
                 switch action {
                 case .shortcut: happened.append("swipe")

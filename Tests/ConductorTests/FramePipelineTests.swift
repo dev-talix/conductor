@@ -114,6 +114,35 @@ final class FramePipelineTests: XCTestCase {
         XCTAssertEqual(scrolls, [], "bringing the hand back scrolls nothing")
     }
 
+    func testAFistHeldLongEnoughCruisesOnceItOpensUntilAFistStopsIt() {
+        let raised = CGPoint(x: 0.5, y: 0.36)
+        frame([PoseFixtures.openHand()])
+        frame([PoseFixtures.fist()], count: 2)
+        frame([PoseFixtures.fist(at: raised)], count: 120)
+        XCTAssertEqual(last?.recognized.feedback.cruiseReady, false, "four seconds in: not yet")
+        frame([PoseFixtures.fist(at: raised)], count: 45)
+        XCTAssertEqual(last?.recognized.feedback.cruiseReady, true)
+        XCTAssertEqual(last?.recognized.label, "Closed fist: Scroll. Open your hand to keep scrolling")
+        let held = scrolls.last!
+        commands = []
+        frame([PoseFixtures.openHand(at: raised)], count: 60)
+        XCTAssertEqual(scrolls.count, 60, "the page keeps moving with the hand open")
+        XCTAssertTrue(scrolls.allSatisfy { abs($0 - held) <= 1 }, "at the speed it was held at")
+        XCTAssertEqual(last?.recognized.label, "Cruising: make a fist to stop")
+        XCTAssertTrue(pipeline.isCruising)
+        // The hand rests out of view and the page goes on.
+        commands = []
+        frame([], count: 90)
+        XCTAssertEqual(scrolls.count, 90)
+        XCTAssertEqual(last?.recognized.label, "Cruising: raise your hand to stop")
+        // Back up as a fist: the page stops, and the lever starts from rest.
+        frame([PoseFixtures.fist(at: raised)], count: 3)
+        commands = []
+        frame([PoseFixtures.fist(at: raised)], count: 10)
+        XCTAssertEqual(scrolls, [])
+        XCTAssertFalse(pipeline.isCruising)
+    }
+
     func testAFistFlickScrollsThenCoastsThenStopsOnAClick() {
         pipeline = makePipeline { $0.scrollStyle = .travel }
         frame([PoseFixtures.openHand()])
