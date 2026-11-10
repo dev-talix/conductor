@@ -580,7 +580,7 @@ final class Engine: @unchecked Sendable {
             quality.addBrightness(luma)
         }
         let detectStart = CACurrentMediaTime()
-        let hands = tracker.detect(in: buffer)
+        let hands = tracker.detect(in: buffer, at: now)
         let detectMs = (CACurrentMediaTime() - detectStart) * 1000
         guard input.isCurrent(inputToken) else { return }
         if lastHandTime == 0 || !hands.isEmpty { lastHandTime = now }
