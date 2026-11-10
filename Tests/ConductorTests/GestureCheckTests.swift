@@ -58,13 +58,13 @@ final class GestureCheckTests: XCTestCase {
 
     func testNikhilsFlatHandCountsAsOpenAtTheNewThreshold() throws {
         let ready = try step("right-readyPose")
-        // His median flat hand (0.43) reads as open; a thumb tucked in (0.3) does not.
+        // His median flat hand (0.43) reads as open; a thumb tucked in (0.2) does not.
         XCTAssertEqual(phase(ready, [openHand(thumbOut: 0.43)]).hitRate, 1)
-        XCTAssertEqual(phase(ready, [openHand(thumbOut: 0.3)]).hitRate, 0)
+        XCTAssertEqual(phase(ready, [openHand(thumbOut: 0.2)]).hitRate, 0)
         let result = GestureCheck.score(ready, made: phase(ready, [openHand(thumbOut: 0.43)]),
-                                        rest: phase(ready, [openHand(thumbOut: 0.3)]))
+                                        rest: phase(ready, [openHand(thumbOut: 0.2)]))
         XCTAssertEqual(result.verdict, .clear)
-        XCTAssertEqual(result.suggestedThreshold!, 0.365, accuracy: 0.001)
+        XCTAssertEqual(result.suggestedThreshold!, 0.315, accuracy: 0.001)
     }
 
     func testVerdictsFollowTheHitRates() {

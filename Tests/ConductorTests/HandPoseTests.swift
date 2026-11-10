@@ -108,11 +108,12 @@ final class OpenHandThumbTests: XCTestCase {
     }
 
     func testTheThumbThresholdTakesNikhilsFlatHand() {
-        // His flat hand measured a median of 0.43 and a quarter of frames under 0.37; at 0.5 the
-        // ready pose passed one frame in five.
+        // His flat hand measured a median of 0.41 to 0.43 and a quarter of frames under 0.35. At
+        // 0.4 every other frame failed and restarted the hold.
         XCTAssertTrue(hand(thumbOut: 0.43).isOpenHand)
         XCTAssertTrue(hand(thumbOut: 0.41).isOpenHand)
-        XCTAssertFalse(hand(thumbOut: 0.3).isOpenHand, "a thumb tucked against the hand")
+        XCTAssertTrue(hand(thumbOut: 0.33).isOpenHand, "the lower quarter of his flat-hand frames")
+        XCTAssertFalse(hand(thumbOut: 0.2).isOpenHand, "a thumb tucked against the hand")
     }
 }
 
