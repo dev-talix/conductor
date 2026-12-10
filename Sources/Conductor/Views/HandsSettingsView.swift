@@ -45,14 +45,37 @@ struct HandsSettingsView: View {
                     Caption("Turns camera tracking on or off from any app. Bind a gesture to Pause / resume in the Gestures tab to pause without turning the camera off.")
                 }
             }
-            Section("Presets") {
-                HStack {
+            Section("Accessibility profiles") {
+                let active = Preset.matching(preferences.settings)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
                     ForEach(Preset.allCases) { preset in
-                        Button(preset.title) { preset.apply(to: &preferences.settings) }
-                            .help(preset.summary)
+                        let selected = active == preset
+                        Button {
+                            preset.apply(to: &preferences.settings)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: preset.symbolName)
+                                    .foregroundStyle(selected ? .white : .accentColor)
+                                Text(preset.title)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .padding(.horizontal, 8)
+                            .foregroundStyle(selected ? .white : .primary)
+                            .background(selected ? Color.accentColor : Color.primary.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(preset.summary)
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
                 }
-                Caption(Preset.allCases.map { "\($0.title): \($0.summary)" }.joined(separator: "\n"))
+                if let active {
+                    Caption("\(active.title): \(active.summary) Profiles adjust smoothing, aiming speed, pinch range, click dead zone, dwell click, box size, target magnetism, Action Bar, and pause corner while keeping your gesture bindings and calibrations.")
+                } else {
+                    Caption("Custom settings active. Picking any profile sets smoothing, aiming speed, pinch range, click dead zone, dwell click, box size, target magnetism, Action Bar, and pause corner while keeping your gesture bindings and calibrations.")
+                }
             }
             Section("Main hand") {
                 Picker("Cursor follows", selection: $preferences.settings.mainHand) {

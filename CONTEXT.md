@@ -25,7 +25,7 @@ One trigger read from one frame: the number it's decided on and whether it could
 _Avoid_: detection (that includes the holds), recognition
 
 **Action**:
-What a trigger does when bound: click or drag, right click, scroll, zoom, a shortcut, hold a key, pause or resume, or nothing.
+What a trigger does when bound: click or drag, double click, right click, middle click, sticky drag, clutch, scroll, scroll mode, zoom, action bar, Dictation, on-screen keyboard, Mission Control, Undo/Copy/Paste/Escape/Return, a custom shortcut, hold a key, pause or resume, switch display, or nothing.
 _Avoid_: binding (that is the trigger-to-action pair), command
 
 **Gesture map**:
@@ -121,7 +121,7 @@ The small always-on-top picture of the control box and the pointer, for finding 
 _Avoid_: overlay, HUD
 
 **Gesture log**:
-The per-frame record of hand poses, measurements, and what the pipeline did, kept for every tracking session and sent to the developer, for tuning.
+The opt-in per-frame record of hand poses, measurements, and what the pipeline did, written locally when diagnostic recording is turned on in Settings > Data and uploaded only when uploads are explicitly enabled. Both are off by default.
 _Avoid_: telemetry, analytics
 
 **Recording**:
@@ -129,5 +129,25 @@ A finished gesture log, or a gesture check report, as a file: what the upload se
 _Avoid_: telemetry, analytics, event, session
 
 **Gesture check**:
-Walking every trigger for each hand, made then rested, and scoring how cleanly the current threshold reads it: clear, weak, or refused. A report, not a calibration; it changes nothing.
-_Avoid_: gesture calibration (nothing is saved to settings), training
+Walking every trigger for each hand, made then rested, and scoring how cleanly the current threshold reads it: clear, weak, or refused. Offers **Apply to Settings** to save gap-safe per-user thresholds into `TrackingThresholds`, or closes without changing settings.
+_Avoid_: training
+
+**Target magnetism**:
+Background macOS Accessibility hit-testing (on a utility queue with a 40 ms IPC timeout) that gently steadies slow cursor movement over compact buttons, links, checkboxes, and window controls while suspending during drags, dead zones, text fields, and fast moves.
+_Avoid_: auto-aim, sticky cursor
+
+**Sticky drag**:
+Toggling the left mouse button down (`dragLock`) so the user can drag with a relaxed open hand and tap or dwell again to drop, without holding a pinch.
+_Avoid_: drag mode, lock click
+
+**Action bar**:
+The non-activating floating strip (`ActionPalette`) giving one-tap or dwell access to Click, 2×, Right click, Sticky drag, Scroll mode, Dictation, On-screen keyboard, Undo, and Pause without stealing keyboard focus from the frontmost app.
+_Avoid_: toolbar, dock
+
+**Hot-corner pause**:
+Pushing the hand slightly past a chosen corner of the control box for 0.8 seconds to pause or resume hand control completely hands-free without overlapping screen menu bars or window controls.
+_Avoid_: screen corner
+
+**Accessibility profile**:
+One of the goal-oriented presets (`Standard`, `No-Pinch / Dwell`, `Tremor / Steady`, `Low-Effort / RSI`, `Bigger movements`) offered in the Setup Assistant and Settings > Hands.
+_Avoid_: mode, theme

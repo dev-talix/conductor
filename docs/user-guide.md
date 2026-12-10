@@ -8,9 +8,10 @@ Set up your camera, learn the gestures, and adjust Conductor to your hands and d
 
 ## First launch
 
-On first launch a setup assistant walks through six steps: camera access, Accessibility, your
-screens and where the camera sits, look calibration, reach and pointer speed, and the gestures.
-It's in the menu bar menu afterwards too.
+On first launch a 4-step setup assistant walks through choosing an accessibility profile, granting
+Camera and Accessibility permissions (with opt-in diagnostic toggles), setting your camera placement
+and optional reach or multi-display look calibration, and practicing taking control, clicking targets,
+and scrolling live. It is available in the menu bar menu afterwards too.
 
 Show Preview starts the camera and shows the hand landmarks Vision found, plus a dashed green box:
 that box is the part of the frame that maps to your whole screen. Turn on Edit box under the
@@ -67,7 +68,7 @@ and its bindings apply while it's in front.
 The cursor follows your index knuckle. Pinching, raising two fingers, and making a fist all
 move your fingertips but not the knuckle, so none of them drag the cursor and clicks land where you
 aimed. At pinch start the cursor also holds still until your hand moves about 3.5% of the frame
-(Settings > Tracking > Click dead zone), which stops a click turning into an accidental drag. A
+(Settings > Tracking > Advanced fine-tuning > Click dead zone), which stops a click turning into an accidental drag. A
 firm pinch held for a second or more drifted up to 3.3% in recorded logs, and at the old 1.2% those
 clicks dragged. The cursor holds where it was when the button went down, not where the smoothing
 was still heading, which used to creep it on by 10 to 12 px after the press. Past the dead zone
@@ -99,7 +100,7 @@ rest your hand, in view or out of it. That is a cruise. Make a fist to stop it (
 follows the fist again, starting from rest), or click, or raise your hand after it has been out of
 view for a couple of seconds. The ring stays green with its arrow for as long as the page cruises,
 and a cruise ends by itself after ten minutes. To stop without a cruise, bring your hand back to where the scroll started
-before you open it, or lower it out of view still closed. Settings > Tracking > Keep scrolling
+before you open it, or lower it out of view still closed. Settings > Tracking > Advanced fine-tuning > Keep scrolling
 after you let go turns cruising off. The cursor holds still
 in the two-finger pose, and a quick sideways flick in it swipes. Rest the hand briefly before the
 next flick; you can keep the two fingers raised. Vertical movement with a little sideways drift
@@ -110,7 +111,7 @@ over starting a pinch, including while the pose is being confirmed. To make a se
 leave the little finger extended so the shapes differ. A pinch already held keeps its binding until
 you release it.
 
-Settings > Tracking > Scroll by switches to the older style, Move your hand, where the page follows
+Settings > Tracking > Advanced fine-tuning > Scroll by switches to the older style, Move your hand, where the page follows
 your hand like a trackpad and a flick coasts. It's less steady: the camera's frame-to-frame noise
 in your palm position goes straight into the wheel.
 
@@ -196,7 +197,11 @@ hold. Fingers that look curled or a palm turned edge-on still cannot start a cro
 - Colorblind-safe cursor ring. The cursor ring draws high-contrast center glyphs (padlock for sticky
   drag, pause bars for clutch/hot corner, arrows for scroll/cruise, dots for dwell, checkmark for
   ready pose) and respects macOS Reduce Motion.
-- Presets. Standard, Steadier (for tremor), and Bigger movements, in Settings > Hands.
+- Accessibility profiles. Five one-click starting points in the Setup Assistant and Settings > Hands:
+  Standard, No-Pinch / Dwell, Tremor / Steady, Low-Effort / RSI, and Bigger movements. Profiles adjust
+  smoothing, aiming speed, pinch range, click dead zone, dwell click, box size, target magnetism,
+  Action Bar, and pause corner while keeping your custom gesture bindings, app profiles, and
+  calibrations. Picking Standard restores all preset fields.
 - Pause / resume. Bind a gesture to it to stop input with the camera still on; the same gesture
   resumes.
 - Cursor ring. Shows pinch, dwell, and ready-pose progress around the cursor.
@@ -204,7 +209,7 @@ hold. Fingers that look curled or a palm turned edge-on still cannot start a cro
   taking control, giving it back, pausing, and resuming are announced.
 - Fine control. Slow, careful moves carry the cursor 35% of the usual distance so small targets
   are easier to hit. Quick moves go the full distance and bring the cursor back in line with your
-  hand. Settings > Tracking > Slow-move speed; 100% turns it off.
+  hand. Settings > Tracking > Fine aiming speed; 100% turns it off.
 - Trackpad mode. Settings > Tracking: the cursor moves by hand travel with acceleration instead of
   sitting where your hand is.
 - Push-to-talk. "Hold a key" holds any key while a gesture is held. Settings > Gestures has a
@@ -334,10 +339,9 @@ don't: run it again if you move the camera.
 
 ## Tuning
 
-Menu bar > Settings. Start with the control box: make it as small as you can while still aiming
-comfortably, since a smaller box means less arm travel. If aiming still feels too fast, lower the
-slow-move speed. If the cursor shivers, lower the smoothing cutoff. If clicks fire when you don't
-mean them to, lower pinch engage. If they chatter, raise pinch release.
+Menu bar > Settings > Tracking starts with plain-English controls for Reach width, Pointer steadiness,
+Click ease, and Scroll speed. Open **Advanced fine-tuning** to adjust exact smoothing Hz, box height
+and offset, pinch engage/release hand-width ratios, click dead zone, scroll style, and zoom method.
 
 Lighting matters more than anything else. Vision needs to see your fingers clearly against the
 background. A lamp in front of you beats a bright window behind you.

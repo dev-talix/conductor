@@ -204,8 +204,14 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         if setupWindow == nil {
             let view = SetupAssistantView(
                 preferences: preferences, state: state,
+                uploads: engine.logUploader != nil,
                 calibrate: { [weak self] in self?.calibrate() },
                 calibrateLook: { [weak self] in self?.calibrateLook() },
+                startTracking: { [weak self] in
+                    guard let self, !self.state.isRunning else { return }
+                    Task { await self.engine.start() }
+                },
+                toggleScrollMode: { [weak self] in self?.engine.toggleScrollMode() },
                 done: { [weak self] in
                     UserDefaults.standard.set(true, forKey: "setupComplete")
                     self?.setupWindow?.close()
@@ -238,14 +244,21 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         }
     }
 
-    /// Opens the preview so you can see yourself, then records your reach.
+    /// Opens the preview so you can see yourself, then records your reach. When invoked from the
+    /// Setup Assistant, closes the temporary preview afterward and restores focus to setup so the
+    /// wizard's Continue button and Practice step stay unobstructed.
     @objc func calibrate() {
+        let hadPreviewOpen = previewWindow?.isVisible == true
+        let returnToSetup = setupWindow?.isVisible == true
         showPreview()
         let preferences = self.preferences
         let engine = self.engine
-        Task {
+        Task { [weak self] in
             await engine.calibrate { box in
                 if let box { preferences.settings.calibratedBox = box }
+                guard let self, returnToSetup else { return }
+                if !hadPreviewOpen { self.previewWindow?.close() }
+                self.present(self.setupWindow)
             }
         }
     }

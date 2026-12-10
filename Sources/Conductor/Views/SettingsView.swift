@@ -3,6 +3,7 @@ import SwiftUI
 struct TrackingSettingsView: View {
     @ObservedObject var preferences: Preferences
     let calibrate: () -> Void
+    @State private var showAdvanced = false
 
     var body: some View {
         Form {
@@ -10,58 +11,81 @@ struct TrackingSettingsView: View {
                 Picker("Cursor moves", selection: $preferences.settings.pointerMode) {
                     ForEach(Preferences.PointerMode.allCases) { Text($0.title).tag($0) }
                 }
-                SettingSlider(title: "Slow-move speed", value: $preferences.settings.slowMoveSpeed, range: 0.1...1.0, format: "%.0f%%", scale: 100)
-                    .disabled(preferences.settings.pointerMode != .absolute)
-                Caption("To where your hand is: slow, careful moves carry the cursor this much of the usual distance, so small targets are easier to hit. Quick moves go the full distance and bring the cursor back in line with your hand. 100% turns this off.")
-                SettingSlider(title: "Trackpad speed", value: $preferences.settings.trackpadSpeed, range: 0.3...3.0, format: "%.1fx")
-                    .disabled(preferences.settings.pointerMode != .relative)
-                Toggle("Hold other hand open as a clutch", isOn: $preferences.settings.relativeClutch)
-                    .disabled(preferences.settings.pointerMode != .relative)
-                Caption("Like a trackpad: the cursor moves by how far your hand moves, faster when you move faster. Hold your other hand open (or bind a clutch gesture) to freeze the cursor while you reposition your hand comfortably.")
+                if preferences.settings.pointerMode == .absolute {
+                    SettingSlider(title: "Fine aiming speed", value: $preferences.settings.slowMoveSpeed, range: 0.1...1.0, format: "%.0f%%", scale: 100)
+                    Caption("Slow, careful moves carry the cursor this fraction of the usual distance so small targets are easier to hit. Quick moves catch right back up. 100% turns this off.")
+                } else {
+                    SettingSlider(title: "Trackpad speed", value: $preferences.settings.trackpadSpeed, range: 0.3...3.0, format: "%.1fx")
+                    Toggle("Hold other hand open as a clutch", isOn: $preferences.settings.relativeClutch)
+                    Caption("Moves the cursor like a trackpad. Hold your other hand open (or bind a clutch gesture) to freeze the cursor while you reposition your hand comfortably.")
+                }
             }
-            Section("Control box") {
-                SettingSlider(title: "Width", value: $preferences.settings.boxWidth, range: 0.15...1.0, format: "%.0f%%", scale: 100)
+            Section("Arm reach") {
+                let calibrated = preferences.settings.calibratedBox != nil
+                SettingSlider(title: "Reach width", value: $preferences.settings.boxWidth, range: 0.15...1.0, format: "%.0f%%", scale: 100)
+                    .disabled(calibrated)
                 Toggle("Match the shape of your screens", isOn: $preferences.settings.matchScreenShape)
-                SettingSlider(title: "Height", value: $preferences.settings.boxHeight, range: 0.15...1.0, format: "%.0f%%", scale: 100)
-                    .disabled(preferences.settings.matchScreenShape)
-                SettingSlider(title: "Vertical offset", value: $preferences.settings.boxOffsetY, range: -0.3...0.3, format: "%+.0f%%", scale: 100)
-                Toggle("Mirror camera (hand right = cursor right)", isOn: $preferences.settings.mirrored)
+                    .disabled(calibrated)
                 HStack {
-                    Text(preferences.settings.calibratedBox == nil ? "Automatic box" : "Using your calibrated reach")
+                    Text(calibrated ? "Using calibrated reach" : "Automatic reach box")
                     Spacer()
-                    if preferences.settings.calibratedBox != nil {
+                    if calibrated {
                         Button("Use automatic") { preferences.settings.calibratedBox = nil }
                     }
                     Button("Calibrate…", action: calibrate)
                 }
-                Caption("Calibrating measures the area you can comfortably reach and uses it as the box, replacing the size, shape, and camera-position settings. The dashed box in the preview maps to your screens, and you can drag it there: inside to move it, a corner to resize it. That saves it like a calibration. Smaller means less arm travel but coarser aim. Matching the shape keeps up-down and left-right moves at the same speed, which matters most for stacked screens. The box only places the cursor; scrolling and the hand signs work anywhere the camera sees your hand.")
+                Caption(calibrated
+                    ? "Your calibrated reach box overrides reach width, screen shape, box height, and vertical offset. Click Use automatic to adjust those sliders again."
+                    : "Smaller values (down to 15%) let you aim from a desk-resting hand with minimal arm travel; larger values give finer control.")
             }
-            Section("Feel") {
-                SettingSlider(title: "Smoothing cutoff", value: $preferences.settings.smoothing, range: 0.1...3.0, format: "%.1f Hz")
-                Caption("Lower is steadier but laggier. 0.6 is a good start; go down to 0.3 if the cursor still shivers.")
-                SettingSlider(title: "Pinch engage", value: Binding(get: { preferences.settings.pinchEngage },
-                                                                    set: { preferences.settings.setPinchEngage($0) }),
-                              range: 0.15...0.6, format: "%.2f")
-                SettingSlider(title: "Pinch release", value: Binding(get: { preferences.settings.pinchRelease },
-                                                                     set: { preferences.settings.setPinchRelease($0) }),
-                              range: 0.3...0.9, format: "%.2f")
-                Caption("Thumb-to-index distance in hand widths. Release must stay above engage or clicks will chatter.")
-                SettingSlider(title: "Click dead zone", value: $preferences.settings.pinchDeadZone, range: 0.005...0.05, format: "%.1f%%", scale: 100)
-                Caption("How far your hand can drift during a pinch before a click becomes a drag. Raise it if clicks keep turning into small drags.")
-                Picker("Scroll by", selection: $preferences.settings.scrollStyle) {
-                    ForEach(Preferences.ScrollStyle.allCases) { Text($0.title).tag($0) }
+            Section("Comfort") {
+                Picker("Pointer steadiness", selection: Binding(
+                    get: { TrackingComfort.Steadiness.nearest(to: preferences.settings.smoothing) },
+                    set: { preferences.settings.smoothing = $0.smoothingHz }
+                )) {
+                    ForEach(TrackingComfort.Steadiness.allCases) { Text($0.title).tag($0) }
                 }
-                Caption("Hold your hand off centre: make a fist (or raise two fingers), then hold your hand above where it was to scroll down the page, or below to scroll up. Farther is faster, and letting go stops (after a long hold, see below). Nothing moves when you bring your hand back. Move your hand: the page follows your hand instead, like a trackpad.")
+                .pickerStyle(.segmented)
+                Picker("Click ease", selection: Binding(
+                    get: { TrackingComfort.ClickEase.nearest(to: preferences.settings.pinchEngage) },
+                    set: { $0.apply(to: &preferences.settings) }
+                )) {
+                    ForEach(TrackingComfort.ClickEase.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                if !preferences.settings.thresholds.perFingerPinch.isEmpty {
+                    Caption("Personalized per-finger pinch thresholds from Check Gestures are active and override Click ease for calibrated fingers. Reset thresholds below to return to global pinch settings.")
+                }
                 SettingSlider(title: "Scroll speed", value: $preferences.settings.scrollGain, range: 0.2...3.0, format: "%.1fx")
-                Toggle("Keep scrolling after you let go", isOn: $preferences.settings.momentumScroll)
-                Caption("Hold your hand off centre: after 5 seconds scrolling one way the ring turns green, and opening your hand then keeps the page moving at that speed so you can rest it. Make a fist or click to stop, or raise your hand again once it has been out of view for a couple of seconds. Bring your hand back to where it started before letting go and the page stops. Move your hand: a flick coasts and slows to a stop.")
+                Caption("Pick a quick feel above, or open Advanced fine-tuning below to adjust exact smoothing Hz, pinch distances, and dead zones.")
             }
-            Section("Zoom") {
-                Picker("Send zoom as", selection: $preferences.settings.zoomWithKeys) {
-                    Text("Cmd + scroll wheel").tag(false)
-                    Text("Cmd + / Cmd - keys").tag(true)
+            Section {
+                let calibrated = preferences.settings.calibratedBox != nil
+                DisclosureGroup("Advanced fine-tuning", isExpanded: $showAdvanced) {
+                    SettingSlider(title: "Box height", value: $preferences.settings.boxHeight, range: 0.15...1.0, format: "%.0f%%", scale: 100)
+                        .disabled(calibrated || preferences.settings.matchScreenShape)
+                    SettingSlider(title: "Vertical offset", value: $preferences.settings.boxOffsetY, range: -0.3...0.3, format: "%+.0f%%", scale: 100)
+                        .disabled(calibrated)
+                    Toggle("Mirror camera (hand right = cursor right)", isOn: $preferences.settings.mirrored)
+                    SettingSlider(title: "Smoothing cutoff", value: $preferences.settings.smoothing, range: 0.1...3.0, format: "%.1f Hz")
+                    SettingSlider(title: "Pinch engage", value: Binding(get: { preferences.settings.pinchEngage },
+                                                                        set: { preferences.settings.setPinchEngage($0) }),
+                                  range: 0.15...0.6, format: "%.2f")
+                    SettingSlider(title: "Pinch release", value: Binding(get: { preferences.settings.pinchRelease },
+                                                                         set: { preferences.settings.setPinchRelease($0) }),
+                                  range: 0.3...0.9, format: "%.2f")
+                    Caption("Thumb-to-fingertip distance in hand widths. Release stays above engage so clicks do not chatter.")
+                    SettingSlider(title: "Click dead zone", value: $preferences.settings.pinchDeadZone, range: 0.005...0.05, format: "%.1f%%", scale: 100)
+                    Picker("Scroll by", selection: $preferences.settings.scrollStyle) {
+                        ForEach(Preferences.ScrollStyle.allCases) { Text($0.title).tag($0) }
+                    }
+                    Toggle("Keep scrolling after you let go", isOn: $preferences.settings.momentumScroll)
+                    Picker("Send zoom as", selection: $preferences.settings.zoomWithKeys) {
+                        Text("Cmd + scroll wheel").tag(false)
+                        Text("Cmd + / Cmd - keys").tag(true)
+                    }
+                    .pickerStyle(.radioGroup)
                 }
-                .pickerStyle(.radioGroup)
             }
             Section {
                 if preferences.settings.thresholds != TrackingThresholds() {

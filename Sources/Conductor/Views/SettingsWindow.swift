@@ -13,7 +13,7 @@ final class SettingsWindowController: NSWindowController {
         tabs.tabStyle = .toolbar
 
         let all: [(String, String, AnyView, CGFloat)] = [
-            ("Tracking", "hand.raised", AnyView(TrackingSettingsView(preferences: preferences, calibrate: calibrate)), 680),
+            ("Tracking", "hand.raised", AnyView(TrackingSettingsView(preferences: preferences, calibrate: calibrate)), 600),
             ("Displays", "display.2", AnyView(DisplaySettingsView(preferences: preferences, calibrateLook: calibrateLook)), 560),
             ("Gestures", "hand.tap", AnyView(GestureSettingsView(preferences: preferences)), 660),
             ("Hands", "hand.wave", AnyView(HandsSettingsView(preferences: preferences, hotKeyError: hotKeyError)), 840),
