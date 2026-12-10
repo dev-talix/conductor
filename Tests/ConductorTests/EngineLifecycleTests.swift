@@ -230,4 +230,25 @@ final class EngineLifecycleTests: XCTestCase {
         runtime.engine.camera.queue.sync {}
         XCTAssertFalse(runtime.frame(PoseFixtures.pinched()).isEmpty)
     }
+
+    func testUpdateFrontmostAppSwapsActiveProfileMapWithoutFullRefresh() throws {
+        let runtime = try Runtime(binding: .leftButton, fistBinding: .rightClick)
+        defer { runtime.finish() }
+        var safariMap = runtime.engine.preferences.settings.gestureMap
+        safariMap[.fist] = .middleClick
+        runtime.engine.preferences.settings.appProfiles["com.apple.Safari"] = AppProfile(
+            bundleID: "com.apple.Safari", name: "Safari", map: safariMap)
+        runtime.engine.updateFrontmostApp("com.apple.Safari")
+        runtime.engine.camera.queue.sync {}
+        XCTAssertEqual(runtime.engine.state.activeProfileName, "Safari")
+        XCTAssertEqual(runtime.engine.state.activeGestureMap[.fist], .middleClick)
+        runtime.frame(PoseFixtures.openHand())
+        runtime.frame(PoseFixtures.fist())
+        XCTAssertTrue(runtime.sink.commands.contains(.middleClick))
+
+        runtime.engine.updateFrontmostApp("com.apple.Terminal")
+        runtime.engine.camera.queue.sync {}
+        XCTAssertNil(runtime.engine.state.activeProfileName)
+        XCTAssertEqual(runtime.engine.state.activeGestureMap[.fist], .rightClick)
+    }
 }

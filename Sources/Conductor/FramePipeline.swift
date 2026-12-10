@@ -126,6 +126,14 @@ struct FramePipeline {
         return commands
     }
 
+    /// Lightweight binding swap for app switches; releases any held input from the previous profile
+    /// without re-evaluating displays, camera placement, or filters.
+    mutating func replaceMap(_ map: GestureMap) -> [InputCommand] {
+        var commands: [InputCommand] = []
+        for action in recognizer.replaceMap(map) { commands += self.commands(for: action) }
+        return commands
+    }
+
     /// Whether input may be posted (the Accessibility grant). Losing it lets go of everything held,
     /// since the release events would otherwise be dropped too.
     mutating func setInputAllowed(_ allowed: Bool) -> [InputCommand] {

@@ -18,6 +18,12 @@ final class FaceTracker {
     /// Head angles and face size need only rectangles; diagnostics also request eye landmarks.
     func detect(in sampleBuffer: CMSampleBuffer, includeEyeDetails: Bool = true) -> FacePose? {
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .up, options: [:])
+        return detect(using: handler, sampleBuffer: sampleBuffer, includeEyeDetails: includeEyeDetails)
+    }
+
+    /// Reuses an existing Vision request handler so face detection shares buffer preprocessing with
+    /// hand tracking on the same camera frame.
+    func detect(using handler: VNImageRequestHandler, sampleBuffer: CMSampleBuffer, includeEyeDetails: Bool = true) -> FacePose? {
         guard (try? handler.perform([rectangles])) != nil,
               let face = (rectangles.results ?? []).max(by: { area($0.boundingBox) < area($1.boundingBox) })
         else { return nil }

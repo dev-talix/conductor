@@ -4,6 +4,9 @@ import AVFoundation
 /// Camera preview with the detected skeleton drawn on top, and beside it a panel of every bound
 /// gesture showing which one the hand is making. Mirrored so it behaves like a mirror, which is
 /// what people expect when they move their hand and watch the screen.
+/// Camera preview with the detected skeleton drawn on top, and beside it a panel of every bound
+/// gesture showing which one the hand is making. Mirrored so it behaves like a mirror, which is
+/// what people expect when they move their hand and watch the screen.
 struct PreviewView: View {
     @ObservedObject var state: TrackingState
     @ObservedObject var preferences: Preferences
@@ -19,9 +22,6 @@ struct PreviewView: View {
                 .frame(width: 260)
         }
         .frame(minWidth: 740, minHeight: 360)
-        // The preview window is kept for the life of the app, so closing it has to lock the box
-        // again or it would still be unlocked days later. Any window closing will do.
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in editingBox = false }
     }
 
     private var camera: some View {
@@ -80,19 +80,25 @@ private struct GesturePanel: View {
     @ObservedObject var preferences: Preferences
 
     var body: some View {
-        let map = preferences.settings.gestureMap
+        let map = state.activeGestureMap
         let hand = GestureRecognizer.primaryHand(state.hands, prefer: preferences.settings.mainHand)
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                Text("What your hand is doing").font(.headline)
+                HStack {
+                    Text("What your hand is doing").font(.headline)
+                    Spacer(minLength: 0)
+                    if let profileName = state.activeProfileName {
+                        Text(profileName)
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary, in: Capsule())
+                    }
+                }
                 Text(state.gestureLabel).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                 Divider()
                 ForEach(Trigger.allCases.filter { map[$0] != .none }) { trigger in
                     row(trigger, action: map[trigger], hand: hand)
-                }
-                if preferences.settings.appProfiles.isEmpty == false {
-                    Text("Shows the Everywhere bindings. An app with its own profile may differ.")
-                        .font(.caption2).foregroundStyle(.tertiary)
                 }
             }
             .padding(12)

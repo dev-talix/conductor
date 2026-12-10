@@ -18,6 +18,11 @@ final class HandTracker {
     /// the picture is carried against it (see WristCarry).
     func detect(in sampleBuffer: CMSampleBuffer, at time: TimeInterval) -> [HandPose] {
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .up, options: [:])
+        return detect(using: handler, at: time)
+    }
+
+    /// Reuses an existing Vision request handler so hand and face detection share image conversion.
+    func detect(using handler: VNImageRequestHandler, at time: TimeInterval) -> [HandPose] {
         do {
             try handler.perform([request])
         } catch {

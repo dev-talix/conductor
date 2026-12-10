@@ -4,7 +4,7 @@ import Combine
 
 /// Owns the status item. Everything the user can do starts here.
 @MainActor
-final class MenuBarController: NSObject, NSMenuDelegate {
+final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     private let statusItem: NSStatusItem
     private let state = TrackingState()
     private let preferences = Preferences()
@@ -13,6 +13,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var settingsWindow: SettingsWindowController?
     private var setupWindow: NSWindow?
     private var hotKey: HotKey?
+    private var activeHotKeyShortcut = HotKey.defaultShortcut
+    private var hotKeyErrorMessage: String?
+    private var nextHotKeyID: UInt32 = 1
     private var cursorRing: CursorRing?
     private var handMap: HandMap?
     private var cues: Cues?
@@ -22,6 +25,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var cancellables: Set<AnyCancellable> = []
 
     private let toggleItem = NSMenuItem(title: "Start Tracking", action: #selector(toggleTracking), keyEquivalent: "t")
+    private let hotKeyItem = NSMenuItem(title: "Hotkey: ⌃⌥⌘H", action: nil, keyEquivalent: "")
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let handMapItem = NSMenuItem(title: "Show Hand Map", action: #selector(toggleHandMap), keyEquivalent: "")
 
@@ -36,14 +40,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         cursorRing = CursorRing(state: state, preferences: preferences)
         handMap = HandMap(state: state, preferences: preferences)
         cues = Cues(state: state, preferences: preferences)
-        hotKey = HotKey { [weak self] in
-            Task { @MainActor in self?.toggleTracking() }
-        }
-        // Push every preference edit to the camera queue, debounced so slider drags don't flood it.
+        registerHotKey(preferences.settings.toggleHotKey)
+
+        // Push preference edits to the camera queue, debounced so slider drags don't flood it.
         preferences.objectWillChange
             .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.engine.refreshFromMainActor() }
             .store(in: &cancellables)
+        preferences.$settings
+            .map(\.toggleHotKey)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] shortcut in self?.registerHotKey(shortcut) }
+            .store(in: &cancellables)
+        preferences.$settings
+            .map(\.showHandMap)
+            .removeDuplicates()
+            .sink { [weak self] visible in self?.engine.setVisualSurfaces(handMap: visible) }
+            .store(in: &cancellables)
+
         // Screen size can change (display plugged in, resolution switch) while we run.
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in self?.engine.refreshFromMainActor() }
@@ -52,25 +67,99 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             .sink { [weak self] running in self?.updateIcon(running: running) }
             .store(in: &cancellables)
 
+        installSystemPowerObservers()
+
         // Logs left from the last run (quit while recording, a failed upload) go now.
         engine.uploadLogs()
 
-        // Per-app profiles follow the frontmost app.
-        engine.frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        // Per-app profiles follow the frontmost app through the lightweight fast path.
+        engine.updateFrontmostApp(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didActivateApplicationNotification)
             .compactMap { ($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier }
             .sink { [weak self] bundleID in
                 guard let self, bundleID != Bundle.main.bundleIdentifier else { return }
-                self.engine.frontmostBundleID = bundleID
-                self.engine.refreshFromMainActor()
+                self.engine.updateFrontmostApp(bundleID)
             }
             .store(in: &cancellables)
 
-        if !UserDefaults.standard.bool(forKey: "setupComplete") {
+        let setupComplete = UserDefaults.standard.bool(forKey: "setupComplete")
+        if !setupComplete {
             DispatchQueue.main.async { [weak self] in self?.showSetup() }
+        } else if preferences.settings.startTrackingOnLaunch {
+            Task { @MainActor [weak self] in
+                await self?.engine.start(userInitiated: false)
+            }
         }
         updates.start()
+    }
+
+    private func registerHotKey(_ shortcut: Shortcut) {
+        if hotKey != nil, activeHotKeyShortcut == shortcut {
+            hotKeyErrorMessage = nil
+            hotKeyItem.title = "Hotkey: \(shortcut.display)"
+            return
+        }
+        guard HotKey.isValidGlobalShortcut(shortcut) else {
+            hotKeyErrorMessage = "Global shortcuts need ⌘, ⌃, ⌥, or a function key (F1–F12)."
+            return
+        }
+        // Keep the currently working hotkey until the replacement succeeds, releasing the old
+        // registration first only if registering the exact same shortcut.
+        let id = nextHotKeyID
+        nextHotKeyID &+= 1
+        let candidate = HotKey(shortcut: shortcut, id: id) { [weak self] in
+            Task { @MainActor in self?.toggleTracking() }
+        }
+        if candidate.isRegistered {
+            hotKey = candidate
+            activeHotKeyShortcut = shortcut
+            hotKeyErrorMessage = nil
+            hotKeyItem.title = "Hotkey: \(shortcut.display)"
+        } else {
+            hotKeyErrorMessage = candidate.registrationError
+            if hotKey == nil {
+                hotKeyItem.title = "Hotkey \(shortcut.display) unavailable"
+            } else {
+                hotKeyItem.title = "Hotkey: \(activeHotKeyShortcut.display)"
+            }
+            if let error = candidate.registrationError {
+                NSLog("Conductor: \(error)")
+            }
+        }
+    }
+
+    private func installSystemPowerObservers() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.willSleepNotification)
+            .sink { [weak self] _ in self?.engine.suspendForSystemEvent(reason: "sleep") }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in self?.engine.resumeFromSystemEvent(reason: "sleep") }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.screensDidSleepNotification)
+            .sink { [weak self] _ in self?.engine.suspendForSystemEvent(reason: "displaySleep") }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.screensDidWakeNotification)
+            .sink { [weak self] _ in self?.engine.resumeFromSystemEvent(reason: "displaySleep") }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.sessionDidResignActiveNotification)
+            .sink { [weak self] _ in self?.engine.suspendForSystemEvent(reason: "sessionSwitch") }
+            .store(in: &cancellables)
+        workspace.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
+            .sink { [weak self] _ in self?.engine.resumeFromSystemEvent(reason: "sessionSwitch") }
+            .store(in: &cancellables)
+        // Control+Command+Q screen lock posts distributed lock notifications even while the display
+        // stays awake, unlike NSWorkspace.sessionDidResignActiveNotification (fast user switching).
+        let distributed = DistributedNotificationCenter.default()
+        distributed.publisher(for: NSNotification.Name("com.apple.screenIsLocked"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.engine.suspendForSystemEvent(reason: "screenLock") }
+            .store(in: &cancellables)
+        distributed.publisher(for: NSNotification.Name("com.apple.screenIsUnlocked"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.engine.resumeFromSystemEvent(reason: "screenLock") }
+            .store(in: &cancellables)
     }
 
     @objc func showSetup() {
@@ -87,10 +176,28 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             window.title = "Conductor Setup"
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
+            window.delegate = self
             window.center()
             setupWindow = window
         }
         present(setupWindow)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSWindow else { return }
+        if closed === previewWindow {
+            // Destroy PreviewView and its AVCaptureVideoPreviewLayer on close so neither
+            // TrackingState updates nor video preview compositing run in the background.
+            engine.setVisualSurfaces(preview: false)
+            previewWindow?.delegate = nil
+            previewWindow?.contentViewController = nil
+            previewWindow = nil
+        } else if closed === setupWindow {
+            // Release SetupAssistantView so its permission-polling timer stops when closed.
+            setupWindow?.delegate = nil
+            setupWindow?.contentViewController = nil
+            setupWindow = nil
+        }
     }
 
     /// Opens the preview so you can see yourself, then records your reach.
@@ -188,7 +295,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         toggleItem.target = self
         menu.addItem(toggleItem)
-        menu.addItem(withTitle: "Hotkey: ⌃⌥⌘H", action: nil, keyEquivalent: "").isEnabled = false
+        hotKeyItem.isEnabled = false
+        menu.addItem(hotKeyItem)
         menu.addItem(.separator())
         // What you look at, then what you set up once, then the app itself.
         let preview = NSMenuItem(title: "Show Preview", action: #selector(showPreview), keyEquivalent: "p")
@@ -221,7 +329,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         toggleItem.title = state.isRunning ? "Pause Tracking" : "Start Tracking"
         handMapItem.state = preferences.settings.showHandMap ? .on : .off
         if !state.isRunning {
-            statusLine.title = "Tracking is off"
+            statusLine.title = AppLocation.warning() ?? "Tracking is off"
         } else if let problem = state.error ?? state.warning {
             statusLine.title = problem
         } else {
@@ -260,8 +368,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             // above other windows, on every space, and doesn't drop behind when the menu is used.
             window.level = .floating
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.delegate = self
             previewWindow = window
         }
+        engine.setVisualSurfaces(preview: true)
         present(previewWindow)
         if !state.isRunning { Task { await engine.start() } }
     }
@@ -270,13 +380,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if settingsWindow == nil {
             settingsWindow = SettingsWindowController(
                 preferences: preferences,
+                hotKeyError: { [weak self] in self?.hotKeyErrorMessage },
                 calibrate: { [weak self] in self?.calibrate() },
                 calibrateLook: { [weak self] in self?.calibrateLook() },
                 data: DataSettingsView(preferences: preferences,
                                        installID: engine.logUploader?.installID ?? LogUploader.installID(in: .standard),
                                        uploads: engine.logUploader != nil,
                                        showLogs: { [weak self] in self?.showGestureLogs() },
-                                       uploadNow: { [weak self] in self?.engine.uploadLogs() }))
+                                       uploadNow: { [weak self] in self?.engine.uploadLogs(force: true) }))
         }
         present(settingsWindow?.window)
     }
