@@ -22,7 +22,7 @@ Apple's Vision framework tracks your hands on your Mac. Camera images and video 
 
 1. [Download Conductor.zip](https://github.com/dev-talix/conductor/releases/latest/download/Conductor.zip), unzip it, and move **Conductor.app** to **Applications**.
 2. Open the app. Allow **Camera** access, then enable Conductor in **System Settings > Privacy & Security > Accessibility** so it can move the cursor and click.
-3. Follow the setup assistant to choose your camera and displays, calibrate your reach, and try the gestures. Reach calibration is optional; you can use the automatic control box.
+3. Follow the 4-step Setup Assistant to pick an accessibility profile (`Standard`, `No-Pinch / Dwell`, `Tremor / Steady`, `Low-Effort / RSI`, or `Bigger movements`), grant permissions, place your camera, and test aiming, clicking, and scrolling in the live practice sandbox. Reach calibration is optional; you can use the automatic control box.
 4. Hold an open hand still for about half a second to take control. Move your whole hand to aim, then pinch your thumb and index finger to click.
 
 Conductor lives in the menu bar. **Show Preview** displays the hand landmarks and control box.
