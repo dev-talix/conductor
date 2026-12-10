@@ -5,14 +5,9 @@ import Foundation
 /// no camera or CGEvent, so the whole thing is unit tested with synthesized hands. Coordinates in
 /// and out are normalized frame space.
 ///
-/// Control has three states on top of the gesture logic:
-/// - waiting: with the ready pose required, nothing moves until an open hand is held still.
-/// - in control: gestures and the pointer work. Losing the hand for `releaseAfter` hands control back.
-/// - paused: a trigger bound to "Pause / resume" stops all input; the same trigger resumes.
-/// - scroll mode: a trigger bound to "Scroll mode on / off" turns the relaxed hand into a scroll
-///   lever. Where the hand settles becomes neutral; knuckles above it scroll down the page, below
-///   it scroll up, faster the farther they go. Finger shapes do nothing until the same trigger
-///   switches back.
+/// Per-gesture state (pinch debounce, cross hysteresis, swipe trail, dwell stillness, ready hold,
+/// two-finger debounce, scroll-mode neutral) lives in modular sub-trackers (`GestureTrackers.swift`)
+/// so resets and mode transitions cannot leave stray state behind.
 struct GestureRecognizer {
     enum Mode: String {
         case idle = "No hand"
@@ -94,114 +89,82 @@ struct GestureRecognizer {
 
     typealias MainHand = Settings.MainHand
 
-    /// The fields without a default here come from Settings, through `init(_:)`.
+    /// Thresholds and behavior flags for recognition. Sourced from `Settings` (and its
+    /// `TrackingThresholds`), keeping defaults in one place.
     struct Config {
-        /// Thumb-to-fingertip distance (in hand scales) below which a pinch engages.
         var pinchEngage: CGFloat
-        /// Distance above which it releases. Must exceed `pinchEngage` to give hysteresis.
         var pinchRelease: CGFloat
-        /// Two button presses this close together, in seconds, count as a double click.
         var doubleClickInterval: TimeInterval = 0.4
-        /// Pointer stays frozen after a button engages until the hand moves this far (frame units).
         var pinchDeadZone: CGFloat
-        /// Frames of missing hand tolerated before buttons are released. Vision drops a pinched hand
-        /// for up to six frames at a time in recorded logs; releasing a held key or drag over that
-        /// cancelled dictation mid-sentence.
         var lostFrameTolerance: Int = 12
-        /// Two pinches this close in distance count as a tie, and the finger further along the
-        /// hand wins: reaching the thumb to the ring finger drags it past the middle finger, so the
-        /// middle looks pinched too. The index never loses a tie.
         var pinchTieMargin: CGFloat = 0.06
-        /// Seconds a click may sit half open, its fingers back past `pinchEngage` but short of
-        /// `pinchRelease`, before it lets go, as long as the hand hasn't started a drag. After a
-        /// click Nikhil's fingers often rested 0.36 to 0.43 apart and stayed there, so the button
-        /// stayed down for up to a second and the hand's drift turned the click into a drag.
-        /// Drags in the same logs stayed under 0.3 for their whole hold.
-        var halfOpenRelease: TimeInterval = 0.15
-        /// Frames a held middle, ring or little pinch may be kept by a neighbouring fingertip alone
-        /// (see isEngaged). Vision's swaps last a frame or two; a hand that really opened
-        /// shouldn't be held longer than this.
+        var halfOpenRelease: TimeInterval
         var neighbourSwapFrames = 3
-        /// Which hand drives the cursor when two are visible.
         var mainHand: MainHand
-        /// Require an open hand held still before anything moves.
         var requireReadyPose: Bool
         var readyHold: TimeInterval = 0.5
-        /// The ready pose resets if the pointer drifts farther than this while holding.
         var readyStillness: CGFloat = 0.03
-        /// With the ready pose on, control is handed back after the hand is gone this long.
         var releaseAfter: TimeInterval = 1.5
-        /// Click by holding the pointer still.
         var dwellClick: Bool
         var dwellTime: TimeInterval
-        /// Pointer must stay within this radius (frame units) for a dwell to count.
         var dwellRadius: CGFloat
-        /// Matches ScreenMapper: with mirroring, moving your hand to your left is "left".
         var mirrored: Bool
-        /// Sideways knuckle travel in frame units within `swipeWindow`. The wrist stays almost
-        /// still during a flick, so including it in the average missed short wrist flicks.
-        /// Travel must also be mostly horizontal (see swipeTravel).
-        var swipeDistance: CGFloat = 0.035
+        var swipeDistance: CGFloat
         var swipeWindow: TimeInterval = 0.25
-        /// Seconds a pinch must hold before it engages, so a fingertip passing the thumb doesn't
-        /// click. 0.06 is the third frame at 30 fps.
         var pinchHold: TimeInterval = 0.06
-        /// A pinch can't start while its finger looks shorter than this, in palm widths. Aimed at
-        /// the lens, the camera can't tell whether the fingertip touches the thumb.
-        var minimumFingerLength: CGFloat = 0.5
-        /// Index and middle count as crossed past this (see HandPose.fingerCross), and uncrossed
-        /// below `crossRelease`. Deliberate crosses in recorded logs read 0.4 to 0.7; two fingers
-        /// held touching read up to 0.21, which at 0.2 switched scroll mode by accident.
-        var crossEngage: CGFloat = 0.3
-        var crossRelease: CGFloat = 0.15
-        /// Seconds the fingers must stay crossed, so a hand passing through the shape doesn't fire.
+        var minimumFingerLength: CGFloat
+        var crossEngage: CGFloat
+        var crossRelease: CGFloat
         var crossHold: TimeInterval = 0.3
-        /// Frames in a row reading uncrossed, or unreadable, that a held cross rides out. Vision
-        /// drops the occluded index tip for a frame at a time while the fingers are crossed, and
-        /// in recorded logs that restarted the hold on six attempts out of seven. The ridden-out
-        /// frames don't count toward `crossHold`, so a borderline reading can't be padded into a switch.
         var crossDropFrames = 3
-        /// Seconds the cross must hold to leave scroll mode. Shorter than `crossHold`: the finger
-        /// underneath hides its tip, and Vision found it on about half the frames of a real cross in
-        /// recorded logs, so holds of 0.6 s read as 0.27 s of crossing and never switched back. A
-        /// switch out by mistake only brings the pointer back, where a switch in by mistake stops it.
         var crossExitHold: TimeInterval = 0.15
-        /// Seconds a fist must hold in scroll mode to leave it, for when the cross won't read at
-        /// all. A relaxed hand working the lever read as a fist on one frame in 415 in recorded
-        /// logs; the fists Nikhil made when scrolling "stopped working" lasted 0.2 to 0.23 s.
-        var fistExitHold: TimeInterval = 0.2
-        /// Both hands' thumb-to-index distances must be under this to engage the two-hand pinch,
-        /// and one over `twoHandPinchRelease` lets it go. Looser than a one-hand pinch: pinching
-        /// both hands curls the other fingers into fists and the tips sit 0.4 to 0.5 apart in the
-        /// picture, and two pinched hands are not a shape anything else is mistaken for.
-        var twoHandPinchEngage: CGFloat = 0.5
-        var twoHandPinchRelease: CGFloat = 0.7
-        /// Seconds the pointing sign (index out, thumb out, others curled) must hold before it fires.
+        var fistExitHold: TimeInterval
+        var twoHandPinchEngage: CGFloat
+        var twoHandPinchRelease: CGFloat
         var pointHold: TimeInterval = 0.3
-        /// Scroll mode: after the switch gesture is let go, the hand has this long to settle, and
-        /// where it is then becomes neutral. Uncrossing the fingers can't scroll.
         var neutralSettle: TimeInterval = 0.3
-        /// Knuckle travel from neutral, in frame units, that scrolls nothing. A resting hand wobbles
-        /// about 0.001; a relaxed wrist rock covers about 0.1. Tipping the fingers toward or away
-        /// from the camera both lower the knuckles in the picture, so a rock scrolls both ways only
-        /// from a neutral that is already tipped forward a little.
-        var scrollDeadZone: CGFloat = 0.02
-        /// A held scroll trigger (fist, two fingers) works as a lever too: where the knuckles were
-        /// when it engaged is neutral, and holding them above or below it scrolls at a steady rate.
-        /// Off, the page follows the hand's travel instead and a flick can coast.
+        var scrollDeadZone: CGFloat
         var scrollLever: Bool
+        var openHandThumbOut: CGFloat
+        var pointingThumbOut: CGFloat
+        var facingCameraWidth: CGFloat
+        var perFingerPinch: [String: TrackingThresholds.FingerPinch]
 
         init(_ settings: Settings = Settings()) {
+            let t = settings.thresholds
             pinchEngage = CGFloat(settings.pinchEngage)
             pinchRelease = CGFloat(settings.pinchRelease)
             pinchDeadZone = CGFloat(settings.pinchDeadZone)
+            halfOpenRelease = t.halfOpenRelease
             mainHand = settings.mainHand
             requireReadyPose = settings.requireReadyPose
             dwellClick = settings.dwellClick
             dwellTime = settings.dwellTime
             dwellRadius = CGFloat(settings.dwellRadius)
             mirrored = settings.mirrored
+            swipeDistance = CGFloat(t.swipeDistance)
+            minimumFingerLength = CGFloat(t.minimumFingerLength)
+            crossEngage = CGFloat(t.crossEngage)
+            crossRelease = CGFloat(t.crossRelease)
+            fistExitHold = t.fistExitHold
+            twoHandPinchEngage = CGFloat(t.twoHandPinchEngage)
+            twoHandPinchRelease = CGFloat(t.twoHandPinchRelease)
+            scrollDeadZone = CGFloat(t.scrollDeadZone)
             scrollLever = settings.scrollStyle == .lever
+            openHandThumbOut = CGFloat(t.openHandThumbOut)
+            pointingThumbOut = CGFloat(t.pointingThumbOut)
+            facingCameraWidth = CGFloat(t.facingCameraWidth)
+            perFingerPinch = t.perFingerPinch
+        }
+
+        func effectivePinchEngage(for trigger: Trigger) -> CGFloat {
+            guard let custom = perFingerPinch[trigger.rawValue] else { return pinchEngage }
+            return CGFloat(custom.engage)
+        }
+
+        func effectivePinchRelease(for trigger: Trigger) -> CGFloat {
+            guard let custom = perFingerPinch[trigger.rawValue] else { return pinchRelease }
+            return CGFloat(custom.release)
         }
     }
 
@@ -213,6 +176,8 @@ struct GestureRecognizer {
     private var active: Trigger?
     /// Whether a trigger (pinch, fist, two fingers, both hands) is held right now.
     var isHoldingTrigger: Bool { active != nil }
+    var inScrollMode: Bool { scrollMode.active }
+
     private var lastLeftUpTime: TimeInterval = -1
     private var lastClickCount = 1
     private var frozenPointer: CGPoint?
@@ -222,60 +187,23 @@ struct GestureRecognizer {
     private var lostFrames = 0
     private var lastSeen: TimeInterval = -.infinity
     private var hasControl = false
-    private var readyStart: TimeInterval?
-    private var readyAnchor: CGPoint?
-    /// While paused: the pause trigger that is still physically held. It must be let go and made
-    /// again to resume, otherwise the pinch that paused would immediately resume.
+    /// While paused: the pause trigger that is still physically held.
     private var pauseHeld: Trigger?
-    private var dwellAnchor: CGPoint?
-    private var dwellStart: TimeInterval = 0
-    /// Where the last click happened. Dwell stays disarmed until the pointer moves away from it.
-    private var dwellBlockedAt: CGPoint?
-    /// Set after a gesture or a change of control: the next open-hand frame becomes the block
-    /// point. Using the pointer from that frame, not the pinched one, matters because opening the
-    /// fingers shifts the thumb-index midpoint a little.
-    private var dwellRearm = false
     private var events: [Event] = []
-    /// Recent knuckle positions while in the two-finger pose, oldest first.
-    private var swipeTrail: [(time: TimeInterval, point: CGPoint)] = []
-    /// Blocks the return stroke until the hand rests or the pose ends.
-    private var swipeFired = false
-    /// The two-finger pose, debounced (see trackTwoFingerPose).
-    private var twoFingersHeld = false
-    private var posedFrames = 0
-    private var unposedFrames = 0
-    /// The pinch that's closed this frame and when it closed, whether or not it engaged.
-    private var pinchSince: (trigger: Trigger, time: TimeInterval)?
-    /// Fingertips seen clear of the thumb since the last trigger started or ended. Only these can
-    /// pinch: opening a fist, or letting go of one pinch, swings fingertips past the thumb, and in
-    /// recorded logs that clicked. Full to begin with, so a hand that arrives pinched still works.
-    private var openedFingers: Set<HandJoint> = Set(Trigger.pinches.compactMap(\.fingertip))
-    /// Frames in a row that the held pinch's own fingertip has read as open (see isEngaged).
-    private var neighbourFrames = 0
-    /// Since when a click has sat half open without dragging, and whether that's long enough to
-    /// let go (see trackHalfOpen).
-    private var halfOpenSince: TimeInterval?
-    private var clickOpened = false
-    /// Index and middle crossed this frame (with hysteresis), and since when.
-    private var crossed = false
-    private var crossedSince: TimeInterval?
-    /// Frames in a row a held cross has read uncrossed or unreadable (see trackCrossed), the time
-    /// those frames have taken since the cross formed, and when the cross was last tracked.
-    private var uncrossedFrames = 0
-    private var crossDropped: TimeInterval = 0
-    private var lastCrossTime: TimeInterval?
     /// When the pointing sign formed with a readable direction, while it holds.
     private var pointingSince: TimeInterval?
-    private(set) var inScrollMode = false
-    /// In scroll mode: the trigger that switched in, still held. It must be let go and made again
-    /// to switch back, like the pause trigger.
-    private var switchHeld: Trigger?
-    /// The resting knuckle height scroll mode measures from. It follows the hand until `lockedAt`.
-    private var neutral: (y: CGFloat, lockedAt: TimeInterval)?
-    /// In scroll mode: when the hand closed into a fist, while it stays one (see scrollModeUpdate).
-    private var fistSince: TimeInterval?
+
+    // Modular sub-trackers.
+    private var pinch = PinchTracker()
+    private var cross = CrossTracker()
+    private var swipe = SwipeTracker()
+    private var dwellTracker = DwellTracker()
+    private var ready = ReadyPoseTracker()
+    private var twoFingers = TwoFingerPoseTracker()
+    private var scrollMode = ScrollModeTracker()
+
     /// Consecutive frames needed to start or end the two-finger pose.
-    static let poseFrames = 3
+    static let poseFrames = TwoFingerPoseTracker.poseFrames
 
     init(config: Config = Config(), map: GestureMap = .standard) {
         self.config = config
@@ -283,15 +211,13 @@ struct GestureRecognizer {
     }
 
     /// Swaps the bindings without touching control or pause state (switching apps shouldn't make
-    /// you take control again). Anything held under the old bindings is let go first; the returned
-    /// actions release it.
+    /// you take control again). Anything held under the old bindings is let go first.
     mutating func replaceMap(_ newMap: GestureMap) -> [Action] {
         guard newMap != map else { return [] }
         let released = deactivate(at: -1, asClick: false)
-        // A pause pinch still held across the swap keeps blocking resume, as long as it still pauses.
         if let held = pauseHeld, newMap[held] != .pauseTracking { pauseHeld = nil }
-        if let held = switchHeld, newMap[held] != .scrollMode { switchHeld = nil }
-        resetSwipe()
+        if let held = scrollMode.switchHeld, newMap[held] != .scrollMode { scrollMode.switchHeld = nil }
+        swipe.reset()
         map = newMap
         return released
     }
@@ -302,17 +228,11 @@ struct GestureRecognizer {
     }
 
     /// Lets go of anything held, for when the real input was released behind our back (a camera
-    /// stall), without giving up control or ending a pause. The returned actions mirror the release.
+    /// stall), without giving up control or ending a pause.
     mutating func releaseHeld() -> [Action] {
-        resetSwipe()
-        // Time kept passing during the stall; a dwell measured across it would click at once.
-        dwellAnchor = nil
-        dwellRearm = true
-        // The hand may have moved during the stall; settle a new neutral.
-        neutral = nil
-        fistSince = nil
-        // A trigger that is pausing or switching scroll mode, or just did, stays accounted for so the
-        // stall can't flip it.
+        swipe.reset()
+        dwellTracker.clearAnchor(requestRearm: true)
+        scrollMode.clearTransient()
         if let held = active, map[held] == .pauseTracking || map[held] == .scrollMode { return [] }
         return deactivate(at: -1, asClick: false)
     }
@@ -322,23 +242,14 @@ struct GestureRecognizer {
     /// or causes the cursor to jump back on resume. Preserves explicit user pause state.
     mutating func yieldToPhysicalInput() -> [Action] {
         let actions = deactivate(at: -1, asClick: false)
-        pinchSince = nil
-        twoFingersHeld = false
-        posedFrames = 0
-        unposedFrames = 0
-        resetSwipe()
-        readyStart = nil
-        readyAnchor = nil
-        dwellAnchor = nil
-        dwellRearm = true
-        crossed = false
-        crossedSince = nil
-        uncrossedFrames = 0
-        crossDropped = 0
-        lastCrossTime = nil
+        pinch.clearPendingTimers()
+        twoFingers.reset()
+        swipe.reset()
+        ready.reset()
+        dwellTracker.clearAnchor(requestRearm: true)
+        cross.reset()
         pointingSince = nil
-        neutral = nil
-        fistSince = nil
+        scrollMode.clearTransient()
         if config.requireReadyPose {
             hasControl = false
         }
@@ -353,23 +264,21 @@ struct GestureRecognizer {
                 hasControl = false
                 events.append(.releasedControl)
             }
-            // Gone long enough to give back control: back to pointing too, so the hand doesn't
-            // return to a mode it forgot about.
-            if inScrollMode, time - lastSeen > config.releaseAfter { leaveScrollMode() }
+            if scrollMode.active, time - lastSeen > config.releaseAfter { leaveScrollMode() }
             if lostFrames < config.lostFrameTolerance, mode != .idle {
-                // Brief dropout: hold state and the current button so a drag survives a flicker.
                 return output(mode, pointer: nil, actions: [], label: label(for: mode))
             }
             return lose()
         }
         lostFrames = 0
         lastSeen = time
-        trackPinch(primary, at: time)
-        trackNeighbourHold(primary)
-        trackHalfOpen(primary, at: time)
-        trackCrossed(primary, at: time)
+        let twoFingersReserved = (primary.isTwoFingerPose || twoFingers.held) && twoFingerBound
+        pinch.track(primary, map: map, config: config, twoFingersReserved: twoFingersReserved, at: time)
+        pinch.trackNeighbourHold(primary, active: active, config: config)
+        pinch.trackHalfOpen(primary, active: active, pointerFrozen: frozenPointer != nil, config: config, at: time)
+        cross.update(primary, config: config, at: time)
         trackPointing(primary, at: time)
-        trackTwoFingerPose(primary)
+        twoFingers.update(primary, bound: twoFingerBound, crossIsForming: crossIsForming)
 
         let other = Self.otherHand(hands, primary: primary)
 
@@ -379,7 +288,7 @@ struct GestureRecognizer {
         if config.requireReadyPose, !hasControl {
             return waitingUpdate(primary: primary, at: time)
         }
-        if inScrollMode {
+        if scrollMode.active {
             return scrollModeUpdate(primary: primary, other: other, at: time)
         }
         return controlUpdate(primary: primary, other: other, at: time)
@@ -388,61 +297,40 @@ struct GestureRecognizer {
     // MARK: Control states
 
     private mutating func waitingUpdate(primary: HandPose, at time: TimeInterval) -> Output {
-        // Nothing may stay held while waiting for the ready pose.
         let released = deactivate(at: -1, asClick: false)
-        let progress = readyProgress(primary, at: time)
+        let progress = ready.progress(primary, config: config, at: time)
         guard progress >= 1 else {
             mode = .waiting
             return output(.waiting, pointer: nil, actions: released, label: Mode.waiting.rawValue,
                           feedback: Feedback(ready: progress))
         }
         hasControl = true
-        readyStart = nil
+        ready.reset()
         events.append(.tookControl)
-        // Don't let the hold that just took control count toward a dwell click.
-        dwellRearm = true
+        dwellTracker.clearAnchor(requestRearm: true)
         mode = .point
         return output(.point, pointer: primary.pointer, actions: released, label: Mode.point.rawValue,
                       feedback: Feedback(ready: 1))
     }
 
     private mutating func pausedUpdate(primary: HandPose, other: HandPose?, at time: TimeInterval) -> Output {
-        // Bindings changed (another app's profile, or an edit) and nothing can resume any more:
-        // resume now rather than leave the user stuck.
         if !Trigger.allCases.contains(where: { map[$0] == .pauseTracking }) {
-            isPaused = false
-            hasControl = true
-            events.append(.resumed)
-            dwellRearm = true
-            mode = .point
-            return output(.point, pointer: nil, actions: [], label: "Resumed")
+            return resumeFromPause()
         }
-        // A swipe bound to pause can resume too.
         if Trigger.swipes.contains(where: { map[$0] == .pauseTracking }), primary.isTwoFingerPose {
-            if let fired = detectSwipe(primary, at: time), map[fired] == .pauseTracking {
-                isPaused = false
-                hasControl = true
-                events.append(.resumed)
-                dwellRearm = true
-                mode = .point
-                return output(.point, pointer: nil, actions: [], label: "Resumed")
+            if let fired = swipe.detect(primary, config: config, at: time), map[fired] == .pauseTracking {
+                return resumeFromPause()
             }
         } else {
-            resetSwipe()
+            swipe.reset()
         }
         if let held = pauseHeld {
             if !isEngaged(held, primary: primary, other: other, holding: true) { pauseHeld = nil }
         } else if let trigger = Trigger.allCases.first(where: {
             map[$0] == .pauseTracking && isEngaged($0, primary: primary, other: other, holding: false)
         }), heldLongEnough(trigger, at: time) {
-            isPaused = false
-            hasControl = true
-            // Treat the resuming trigger as held so it doesn't pause again until released.
             active = trigger
-            events.append(.resumed)
-            dwellRearm = true
-            mode = .point
-            return output(.point, pointer: nil, actions: [], label: "Resumed")
+            return resumeFromPause()
         }
         mode = .paused
         let resumeHint = Trigger.allCases.first { map[$0] == .pauseTracking }.map { "\($0.title) to resume" }
@@ -450,32 +338,34 @@ struct GestureRecognizer {
                       label: resumeHint.map { "Paused: \($0)" } ?? Mode.paused.rawValue)
     }
 
+    private mutating func resumeFromPause() -> Output {
+        isPaused = false
+        hasControl = true
+        events.append(.resumed)
+        dwellTracker.clearAnchor(requestRearm: true)
+        mode = .point
+        return output(.point, pointer: nil, actions: [], label: "Resumed")
+    }
+
     private mutating func controlUpdate(primary: HandPose, other: HandPose?, at time: TimeInterval) -> Output {
-        // Already in control, so turning the ready pose on later doesn't kick you out.
         if !config.requireReadyPose { hasControl = true }
 
-        if twoFingersHeld, active == nil || active == .twoFingers {
+        if twoFingers.held, active == nil || active == .twoFingers {
             return twoFingerUpdate(primary: primary, other: other, posed: primary.isTwoFingerPose, at: time)
         }
         if twoFingerBound, primary.isTwoFingerPose, !crossIsForming, active == nil {
-            // Keep the start of a flick while the pose is being confirmed, but don't fire yet.
-            _ = detectSwipe(primary, at: time, canFire: false)
+            _ = swipe.detect(primary, config: config, at: time, canFire: false)
         } else {
-            resetSwipe()
+            swipe.reset()
         }
         var actions: [Action] = []
 
-        // Does the current trigger still hold? Pinches release through hysteresis; the others are
-        // plain predicates.
         if let current = active, !isEngaged(current, primary: primary, other: other, holding: true) {
             actions += deactivate(at: time, asClick: true)
-            // The fingers have to open before the next pinch. Note what's open right now, so a
-            // hand that is already open can pinch again on the next frame.
-            trackPinch(primary, at: time)
+            let reserved = (primary.isTwoFingerPose || twoFingers.held) && twoFingerBound
+            pinch.track(primary, map: map, config: config, twoFingersReserved: reserved, at: time)
         }
 
-        // Pick a new trigger, or let a higher-priority one preempt. Order: two hands, fist, then the
-        // pinch whose fingertip is closest to the thumb. A preempted button is released, not clicked.
         var justActivated = false
         if let next = chooseTrigger(primary: primary, other: other, at: time), next != active {
             if active != nil { actions += deactivate(at: time, asClick: false) }
@@ -485,17 +375,17 @@ struct GestureRecognizer {
                 mode = .paused
                 return output(.paused, pointer: nil, actions: actions, label: "Paused: \(next.title) to resume")
             }
-            if inScrollMode { return scrollModeEntered(actions: actions) }
+            if scrollMode.active { return scrollModeEntered(actions: actions) }
         }
 
-        // Motion deltas start the frame after activation, when there is a previous sample.
         if let trigger = active, !justActivated {
             actions += motion(for: trigger, primary: primary, other: other, at: time)
         }
 
         let action = active.map { map[$0] } ?? .none
         let pointer = pointerOutput(primary: primary, action: action)
-        var feedback = Feedback(pinch: pinchFeedback(primary), scrollDirection: Self.scrollDirection(of: actions))
+        var feedback = Feedback(pinch: pinch.feedback(primary, active: active, map: map, config: config),
+                                scrollDirection: Self.scrollDirection(of: actions))
         if active == .indexPoint {
             feedback.point = 1
         } else if pointIsForming, let since = pointingSince {
@@ -503,12 +393,11 @@ struct GestureRecognizer {
         }
 
         if config.dwellClick, active == nil, !crossIsForming, !pointIsForming, let live = primary.pointer {
-            let (dwellActions, progress) = dwell(at: live, time: time)
+            let (dwellActions, progress) = dwellTracker.update(at: live, time: time, config: config)
             actions += dwellActions
             feedback.dwell = progress
         } else {
-            dwellAnchor = nil
-            if active != nil { dwellRearm = true }
+            dwellTracker.clearAnchor(requestRearm: active != nil)
         }
 
         mode = Self.mode(for: action)
@@ -521,11 +410,8 @@ struct GestureRecognizer {
 
     // MARK: Two fingers
 
-    /// Two-finger pose: the cursor holds still. Hand travel up and down drives the pose's own
-    /// binding, scroll by default, and a quick sideways flick fires a swipe.
     private mutating func twoFingerUpdate(primary: HandPose, other: HandPose?, posed: Bool, at time: TimeInterval) -> Output {
-        dwellAnchor = nil
-        dwellRearm = true
+        dwellTracker.clearAnchor(requestRearm: true)
         var actions: [Action] = []
         var justActivated = false
         if map[.twoFingers] != .none, active != .twoFingers {
@@ -535,22 +421,21 @@ struct GestureRecognizer {
                 mode = .paused
                 return output(.paused, pointer: nil, actions: actions, label: "Paused: \(Trigger.twoFingers.title) to resume")
             }
-            if inScrollMode { return scrollModeEntered(actions: actions) }
+            if scrollMode.active { return scrollModeEntered(actions: actions) }
         }
-        if posed, let swipe = detectSwipe(primary, at: time) {
-            actions += tapActions(for: swipe)
+        if posed, let fired = swipe.detect(primary, config: config, at: time) {
+            actions += tapActions(for: fired)
             if isPaused {
-                // Pausing can't leave the pose's own binding held.
                 actions += deactivate(at: time, asClick: false)
                 mode = .paused
-                return output(.paused, pointer: nil, actions: actions, label: "Paused: \(swipe.title) to resume")
+                return output(.paused, pointer: nil, actions: actions, label: "Paused: \(fired.title) to resume")
             }
-            if inScrollMode {
+            if scrollMode.active {
                 actions += deactivate(at: time, asClick: false)
                 return scrollModeEntered(actions: actions)
             }
             mode = .swipe
-            return output(.swipe, pointer: nil, actions: actions, label: swipe.title)
+            return output(.swipe, pointer: nil, actions: actions, label: fired.title)
         }
         if active == .twoFingers, !justActivated {
             actions += motion(for: .twoFingers, primary: primary, other: other, at: time)
@@ -565,7 +450,6 @@ struct GestureRecognizer {
                       feedback: Feedback(scrollDirection: Self.scrollDirection(of: actions)))
     }
 
-    /// For the cursor ring: 1 scrolling down the page, -1 up, 0 at rest or not scrolling.
     private static func scrollDirection(of actions: [Action]) -> Int {
         for action in actions {
             switch action {
@@ -579,48 +463,35 @@ struct GestureRecognizer {
 
     // MARK: Scroll mode
 
-    /// The relaxed hand is a lever: knuckles above neutral scroll down the page, below it scroll
-    /// up, faster the farther they go. Only the switch trigger is watched, plus a fist held for
-    /// `fistExitHold` as the way out when the cross won't read; every other shape the fingers make
-    /// while rocking does nothing.
     private mutating func scrollModeUpdate(primary: HandPose, other: HandPose?, at time: TimeInterval) -> Output {
         mode = .scrollMode
-        dwellAnchor = nil
-        dwellRearm = true
+        dwellTracker.clearAnchor(requestRearm: true)
         var actions = deactivate(at: -1, asClick: false)
         let switches = Trigger.allCases.filter { map[$0] == .scrollMode }
-        // Bindings changed (another app's profile, or an edit) and nothing can switch back: switch
-        // back now rather than leave the user stuck.
         guard !switches.isEmpty else { return scrollModeLeft(actions: actions) }
         if Trigger.swipes.contains(where: { map[$0] == .scrollMode }), primary.isTwoFingerPose {
-            if let fired = detectSwipe(primary, at: time), map[fired] == .scrollMode {
+            if let fired = swipe.detect(primary, config: config, at: time), map[fired] == .scrollMode {
                 return scrollModeLeft(actions: actions)
             }
         } else {
-            resetSwipe()
+            swipe.reset()
         }
         var forming = false
-        if let held = switchHeld {
+        if let held = scrollMode.switchHeld {
             if !isEngaged(held, primary: primary, other: other, holding: true) {
-                switchHeld = nil
-                neutral = nil
+                scrollMode.switchHeld = nil
+                scrollMode.neutral = nil
             }
         } else if let trigger = switches.first(where: { isEngaged($0, primary: primary, other: other, holding: false) }) {
             if heldLongEnough(trigger, at: time) {
-                // Treat the trigger as held so it doesn't switch straight back until released.
                 active = trigger
                 return scrollModeLeft(actions: actions)
             }
-            // Making the switch gesture shouldn't scroll.
             forming = true
         }
-        // A fist bound to scroll mode is a switch, handled above; any other fist held for a moment
-        // leaves too, and carries on as whatever it's bound to without having to open first. It
-        // must open before anything else can start, like the switch trigger. Closing the hand tips
-        // the knuckles a little, so the lever waits while the fist forms.
         if primary.isFist, map[.fist] != .scrollMode {
-            let since = fistSince ?? time
-            fistSince = since
+            let since = scrollMode.fistSince ?? time
+            scrollMode.fistSince = since
             if time - since >= config.fistExitHold {
                 leaveScrollMode()
                 actions += activate(.fist, primary: primary, other: other, at: time)
@@ -628,12 +499,12 @@ struct GestureRecognizer {
             }
             return output(.scrollMode, pointer: nil, actions: actions, label: "Scroll mode: hold the fist to leave")
         }
-        fistSince = nil
-        guard switchHeld == nil, !forming, let knuckles = primary.knuckleCenter else {
+        scrollMode.fistSince = nil
+        guard scrollMode.switchHeld == nil, !forming, let knuckles = primary.knuckleCenter else {
             return output(.scrollMode, pointer: nil, actions: actions, label: "Scroll mode: let go, then rest your hand")
         }
-        // The hand just uncrossed its fingers; give it a moment to settle before neutral locks.
-        guard let offset = leverOffset(knuckles: knuckles, settle: config.neutralSettle, at: time) else {
+        guard let offset = scrollMode.leverOffset(knuckles: knuckles, settle: config.neutralSettle,
+                                                  deadZone: config.scrollDeadZone, at: time) else {
             return output(.scrollMode, pointer: nil, actions: actions, label: "Scroll mode: rest your hand")
         }
         actions.append(.scrollLever(offset: offset))
@@ -643,38 +514,15 @@ struct GestureRecognizer {
                       feedback: Feedback(scrollDirection: direction))
     }
 
-    /// The lever: knuckle height from neutral, less the dead zone, signed. Neutral follows the hand
-    /// for `settle` seconds after the lever starts, then locks. Nil while it's settling. Positive is
-    /// the hand above neutral, which ScrollPolicy turns into scrolling down the page at a rate set
-    /// by the offset.
-    private mutating func leverOffset(knuckles: CGPoint, settle: TimeInterval, at time: TimeInterval) -> CGFloat? {
-        if neutral == nil { neutral = (knuckles.y, time + settle) }
-        if let settling = neutral, time < settling.lockedAt {
-            neutral = (knuckles.y, settling.lockedAt)
-            return nil
-        }
-        let offset = knuckles.y - (neutral?.y ?? knuckles.y)
-        let excess = max(0, abs(offset) - config.scrollDeadZone)
-        return offset < 0 ? -excess : excess
-    }
-
     private mutating func enterScrollMode(heldBy trigger: Trigger?) {
-        inScrollMode = true
-        switchHeld = trigger
-        neutral = nil
+        scrollMode.enter(heldBy: trigger)
         events.append(.scrollModeOn)
     }
 
     private mutating func leaveScrollMode() {
-        guard inScrollMode else { return }
-        inScrollMode = false
-        switchHeld = nil
-        neutral = nil
-        fistSince = nil
-        events.append(.scrollModeOff)
+        if scrollMode.leave() { events.append(.scrollModeOff) }
     }
 
-    /// The output for the frame a trigger switched into scroll mode.
     private mutating func scrollModeEntered(actions: [Action]) -> Output {
         mode = .scrollMode
         return output(.scrollMode, pointer: nil, actions: actions, label: "Scroll mode: let go, then rest your hand")
@@ -682,49 +530,17 @@ struct GestureRecognizer {
 
     private mutating func scrollModeLeft(actions: [Action]) -> Output {
         leaveScrollMode()
-        dwellRearm = true
+        dwellTracker.clearAnchor(requestRearm: true)
         mode = .point
         return output(.point, pointer: nil, actions: actions, label: "Pointer")
     }
 
-    // MARK: Swipes
-
     /// Signed horizontal travel, rejecting vertical scrolling with a sideways component.
     /// Shared with the gesture check so its flick readings use the same direction guard.
     static func swipeTravel(from start: CGPoint, to end: CGPoint) -> CGFloat {
-        let dx = end.x - start.x, dy = end.y - start.y
-        return abs(dx) >= abs(dy) * 1.5 ? dx : 0
+        SwipeTracker.travel(from: start, to: end)
     }
 
-    private mutating func detectSwipe(_ hand: HandPose, at time: TimeInterval, canFire: Bool = true) -> Trigger? {
-        guard let point = hand.knuckleCenter else { return nil }
-        swipeTrail.append((time, point))
-        swipeTrail.removeAll { time - $0.time > max(config.swipeWindow, 0.3) }
-        guard canFire, let first = swipeTrail.first else { return nil }
-        if swipeFired {
-            // A quarter second at rest rearms the gesture without lowering the fingers. A quick
-            // return stroke or a single bad pose frame must not produce another swipe.
-            if time - first.time >= 0.25,
-               swipeTrail.allSatisfy({ $0.point.distance(to: point) < 0.008 }) {
-                swipeFired = false
-                swipeTrail = [(time, point)]
-            }
-            return nil
-        }
-        // Vision x grows to the camera's right. With mirroring that is the user's left.
-        guard let start = swipeTrail.first(where: { time - $0.time <= config.swipeWindow }) else { return nil }
-        let travel = Self.swipeTravel(from: start.point, to: point) * (config.mirrored ? -1 : 1)
-        guard abs(travel) >= config.swipeDistance else { return nil }
-        swipeFired = true
-        return travel < 0 ? .swipeLeft : .swipeRight
-    }
-
-    private mutating func resetSwipe() {
-        swipeTrail.removeAll()
-        swipeFired = false
-    }
-
-    /// What a one-shot trigger does. Button actions become a full click; motion actions do nothing.
     private mutating func tapActions(for trigger: Trigger) -> [Action] {
         switch map[trigger] {
         case .leftButton: return [.leftDown(clickCount: 1), .leftUp(clickCount: 1)]
@@ -744,216 +560,53 @@ struct GestureRecognizer {
         }
     }
 
-    // MARK: Ready pose and dwell
-
-    private mutating func readyProgress(_ hand: HandPose, at time: TimeInterval) -> CGFloat {
-        guard hand.isOpenHand, let p = hand.pointer else {
-            readyStart = nil
-            return 0
-        }
-        if let start = readyStart, let anchor = readyAnchor, p.distance(to: anchor) <= config.readyStillness {
-            return min(1, CGFloat((time - start) / config.readyHold))
-        }
-        readyStart = time
-        readyAnchor = p
-        return 0
-    }
-
-    private mutating func dwell(at point: CGPoint, time: TimeInterval) -> ([Action], CGFloat) {
-        if dwellRearm {
-            dwellRearm = false
-            dwellBlockedAt = point
-            dwellAnchor = nil
-            return ([], 0)
-        }
-        if let blocked = dwellBlockedAt {
-            guard point.distance(to: blocked) > config.dwellRadius * 2 else { return ([], 0) }
-            dwellBlockedAt = nil
-        }
-        if let anchor = dwellAnchor, point.distance(to: anchor) <= config.dwellRadius {
-            let progress = CGFloat((time - dwellStart) / config.dwellTime)
-            if progress >= 1 {
-                dwellAnchor = nil
-                dwellBlockedAt = point
-                return ([.leftDown(clickCount: 1), .leftUp(clickCount: 1)], 1)
-            }
-            return ([], progress)
-        }
-        dwellAnchor = point
-        dwellStart = time
-        return ([], 0)
-    }
-
-    private func pinchFeedback(_ hand: HandPose) -> CGFloat {
-        if let active, active.fingertip != nil, map[active].shape != .motion { return 1 }
-        let distances = Trigger.pinches
-            .filter { map[$0] != .none && map[$0].shape != .motion
-                && TriggerReading.pinchFingerClear(hand, $0.fingertip!, config: config) }
-            .map { pinchDistance(hand, $0.fingertip!) }
-        guard let nearest = distances.min(), config.pinchRelease > config.pinchEngage else { return 0 }
-        return ((config.pinchRelease - nearest) / (config.pinchRelease - config.pinchEngage)).clamped(to: 0...1)
-    }
-
     // MARK: Trigger detection
 
-    /// Starting a trigger is TriggerReading's call. Holding one is decided here, with the release
-    /// thresholds and the state the recognizer keeps.
     private func isEngaged(_ trigger: Trigger, primary: HandPose, other: HandPose?, holding: Bool) -> Bool {
         let canStart = { TriggerReading.of(trigger, primary: primary, other: other, config: self.config).canStart }
         switch trigger {
         case .fist:
-            // The same shape starts and holds it.
             return canStart()
         case .twoHandPinch:
             guard holding else { return canStart() }
             guard let other else { return false }
-            return pinchDistance(primary, .indexTip) < config.twoHandPinchRelease
-                && pinchDistance(other, .indexTip) < config.twoHandPinchRelease
+            return PinchTracker.distance(primary, .indexTip) < config.twoHandPinchRelease
+                && PinchTracker.distance(other, .indexTip) < config.twoHandPinchRelease
         case .swipeLeft, .swipeRight:
-            // Swipes are momentary; they can't be "held" and can't resume a pause.
             return false
         case .twoFingers:
-            return twoFingersHeld
+            return twoFingers.held
         case .crossedFingers:
-            return crossed
+            return cross.crossed
         case .indexPoint:
-            // Starting needs a direction to act on; once held, the sign alone keeps it held, so a
-            // finger drifting toward the lens doesn't drop it and fire again on the way back.
-            return holding ? primary.isPointingSign : pointingSince != nil
+            return holding ? primary.isPointingSign(thumbOut: config.pointingThumbOut) : pointingSince != nil
         case .indexPinch, .middlePinch, .ringPinch, .littlePinch:
-            // Only starting a pinch needs a clear view of the finger. A held one stays held.
             guard holding else { return canStart() }
-            if trigger == active, clickOpened { return false }
-            if pinchDistance(primary, trigger.fingertip!) < config.pinchRelease { return true }
-            // Vision swaps neighbouring fingertips on a hand with the thumb across it, which made
-            // the ring distance jump open for a frame while the little finger read as pinched. A
-            // held middle, ring or little pinch stays held while a neighbouring tip is still at the
-            // thumb. Not the index: a click must release the moment the index opens.
-            return trigger != .indexPinch && neighbourFrames <= config.neighbourSwapFrames
-                && Self.neighbours[trigger, default: []].contains { pinchDistance(primary, $0.fingertip!) < config.pinchRelease }
+            return pinch.isHeld(trigger, active: active, hand: primary, config: config)
         }
     }
-
-    /// Counts frames the held pinch's own fingertip has read as open, which is how long a
-    /// neighbouring tip has been keeping it held. Runs every frame with a hand, before the hold is
-    /// checked.
-    private mutating func trackNeighbourHold(_ hand: HandPose) {
-        guard let active, let tip = active.fingertip, pinchDistance(hand, tip) >= config.pinchRelease else {
-            neighbourFrames = 0
-            return
-        }
-        neighbourFrames += 1
-    }
-
-    /// Notes how long the click held now has sat half open: fingers past `pinchEngage` while the
-    /// pointer is still pinned in the click dead zone. Runs every frame with a hand, before the
-    /// hold is checked. A drag (the pointer has left the dead zone) keeps the full release.
-    private mutating func trackHalfOpen(_ hand: HandPose, at time: TimeInterval) {
-        guard let active, let tip = active.fingertip, frozenPointer != nil,
-              pinchDistance(hand, tip) >= config.pinchEngage else {
-            halfOpenSince = nil
-            clickOpened = false
-            return
-        }
-        let since = halfOpenSince ?? time
-        halfOpenSince = since
-        clickOpened = time - since >= config.halfOpenRelease
-    }
-
-    private static let neighbours: [Trigger: [Trigger]] = [
-        .middlePinch: [.indexPinch, .ringPinch], .ringPinch: [.middlePinch, .littlePinch], .littlePinch: [.ringPinch],
-    ]
 
     private func chooseTrigger(primary: HandPose, other: HandPose?, at time: TimeInterval) -> Trigger? {
         let bound: (Trigger) -> Bool = { self.map[$0] != .none }
         if bound(.twoHandPinch), isEngaged(.twoHandPinch, primary: primary, other: other, holding: active == .twoHandPinch) {
             return .twoHandPinch
         }
-        if active == .twoHandPinch { return nil } // hold until it releases on its own
-        if bound(.crossedFingers), crossed {
-            // Still forming: nothing else starts, so crossing can't click or scroll on the way.
+        if active == .twoHandPinch { return nil }
+        if bound(.crossedFingers), cross.crossed {
             return heldLongEnough(.crossedFingers, at: time) ? .crossedFingers : nil
         }
         if active == .crossedFingers { return nil }
         if bound(.fist), primary.isFist { return .fist }
         if active == .fist { return nil }
         if bound(.indexPoint), pointingSince != nil {
-            // Forming: nothing else starts. The thumb is out, so no pinch could anyway.
             return heldLongEnough(.indexPoint, at: time) ? .indexPoint : nil
         }
         if active == .indexPoint { return nil }
-        if active != nil { return nil } // a held pinch is never swapped for a sibling pinch
-        guard let pinch = pinchSince?.trigger, heldLongEnough(pinch, at: time) else { return nil }
-        return pinch
+        if active != nil { return nil }
+        guard let candidate = pinch.pinchSince?.trigger, heldLongEnough(candidate, at: time) else { return nil }
+        return candidate
     }
 
-    /// The bound pinch closed this frame: the one whose fingertip is nearest the thumb, except
-    /// that on a tie (see `pinchTieMargin`) the finger further along the hand wins, unless the
-    /// index is the nearest. Fingers that haven't opened since the last trigger don't count.
-    private func closedPinch(_ hand: HandPose) -> Trigger? {
-        // Reserve the pose from its first frame. Waiting for its debounce lets a folded thumb
-        // start a ring pinch first, which then blocks scrolling for the rest of the hold.
-        if (hand.isTwoFingerPose || twoFingersHeld), twoFingerBound { return nil }
-        let closed = Trigger.pinches
-            .filter { map[$0] != .none && openedFingers.contains($0.fingertip!) }
-            .compactMap { pinch -> (Trigger, CGFloat)? in
-                let reading = TriggerReading.of(pinch, primary: hand, other: nil, config: config)
-                return reading.canStart ? reading.value.map { (pinch, $0) } : nil
-            }
-            .sorted { $0.1 < $1.1 }
-        guard let nearest = closed.first else { return nil }
-        if nearest.0 == .indexPinch { return .indexPinch }
-        return closed.filter { $0.1 - nearest.1 <= config.pinchTieMargin }
-            .max { Trigger.pinches.firstIndex(of: $0.0)! < Trigger.pinches.firstIndex(of: $1.0)! }?.0
-    }
-
-    /// Remembers when the closed pinch closed, and which fingertips have been clear of the thumb.
-    /// Runs every frame with a hand, in every state, so a pinch that resumes from a pause waits
-    /// just as long as one that engages.
-    private mutating func trackPinch(_ hand: HandPose, at time: TimeInterval) {
-        for tip in Trigger.pinches.compactMap(\.fingertip) where pinchDistance(hand, tip) > config.pinchRelease {
-            openedFingers.insert(tip)
-        }
-        if let pinch = closedPinch(hand) {
-            if pinchSince?.trigger != pinch { pinchSince = (pinch, time) }
-        } else {
-            pinchSince = nil
-        }
-    }
-
-    /// Whether index and middle are crossed, and since when. Runs every frame with a hand, like
-    /// trackPinch.
-    private mutating func trackCrossed(_ hand: HandPose, at time: TimeInterval) {
-        let sinceLast = lastCrossTime.map { time - $0 } ?? 0
-        lastCrossTime = time
-        let reads = crossed
-            ? (hand.fingerCross(holding: true) ?? -.infinity) > config.crossRelease
-            : TriggerReading.of(.crossedFingers, primary: hand, other: nil, config: config).canStart
-        if reads {
-            crossed = true
-            uncrossedFrames = 0
-        } else if crossed {
-            // A held cross rides out a few frames of bad readings before it counts as uncrossed,
-            // but they don't count as holding.
-            uncrossedFrames += 1
-            if uncrossedFrames > config.crossDropFrames {
-                crossed = false
-                uncrossedFrames = 0
-            } else {
-                crossDropped += sinceLast
-            }
-        }
-        if !crossed {
-            crossedSince = nil
-            crossDropped = 0
-        } else if crossedSince == nil {
-            crossedSince = time
-            crossDropped = 0
-        }
-    }
-
-    /// Whether the pointing sign is up with a readable direction, and since when. Runs every frame
-    /// with a hand, like trackPinch.
     private mutating func trackPointing(_ hand: HandPose, at time: TimeInterval) {
         guard pointDirection(hand) != nil else {
             pointingSince = nil
@@ -962,46 +615,23 @@ struct GestureRecognizer {
         if pointingSince == nil { pointingSince = time }
     }
 
-    /// Which way the index finger points in the pointing sign, or nil when the sign can't start.
     private func pointDirection(_ hand: HandPose) -> Direction? {
         TriggerReading.of(.indexPoint, primary: hand, other: nil, config: config).direction
     }
 
-    /// Crossed fingers that mean something. Crossed fingers also have index and middle up and the
-    /// others curled, so while this holds they aren't the two-finger pose, and nothing else fires.
-    private var crossIsForming: Bool { crossed && map[.crossedFingers] != .none }
-    /// The pointing sign that means something, held still long enough to be a dwell otherwise.
+    private var crossIsForming: Bool { cross.crossed && map[.crossedFingers] != .none }
     private var pointIsForming: Bool { pointingSince != nil && map[.indexPoint] != .none }
+    private var twoFingerBound: Bool { map[.twoFingers] != .none || Trigger.swipes.contains { map[$0] != .none } }
 
-    /// Debounces the two-finger pose: a few frames to start and a few missing to end, so a loose
-    /// hand passing through it doesn't scroll or swipe and a one-frame flicker can't fire twice.
-    /// Runs in every state, so letting go of the pose while paused is noticed.
-    private mutating func trackTwoFingerPose(_ hand: HandPose) {
-        let posed = hand.isTwoFingerPose && !crossIsForming
-        if posed { posedFrames += 1; unposedFrames = 0 } else { unposedFrames += 1; posedFrames = 0 }
-        twoFingersHeld = twoFingerBound && (twoFingersHeld ? unposedFrames < Self.poseFrames : posedFrames >= Self.poseFrames)
-    }
-
-    private var twoFingerBound: Bool {
-        map[.twoFingers] != .none || Trigger.swipes.contains { map[$0] != .none }
-    }
-
-    /// Whether a pinch has held `pinchHold`, or a shape its own hold. Other triggers don't wait.
     private func heldLongEnough(_ trigger: Trigger, at time: TimeInterval) -> Bool {
         if trigger == .crossedFingers {
-            let hold = inScrollMode ? config.crossExitHold : config.crossHold
-            return crossedSince.map { time - $0 - crossDropped >= hold } ?? false
+            return cross.isHeldLongEnough(inScrollMode: scrollMode.active, config: config, at: time)
         }
         if trigger == .indexPoint {
             return pointingSince.map { time - $0 >= config.pointHold } ?? false
         }
         guard Trigger.pinches.contains(trigger) else { return true }
-        guard let since = pinchSince, since.trigger == trigger else { return false }
-        return time - since.time >= config.pinchHold
-    }
-
-    private func pinchDistance(_ hand: HandPose, _ fingertip: HandJoint) -> CGFloat {
-        hand.normalizedDistance(.thumbTip, fingertip) ?? .infinity
+        return pinch.isHeldLongEnough(trigger, config: config, at: time)
     }
 
     // MARK: Activation
@@ -1010,10 +640,8 @@ struct GestureRecognizer {
         active = trigger
         lastPalmY = primary.palmCenter?.y
         lastSpread = spread(primary, other)
-        // A scroll lever starts fresh from where this trigger engaged.
-        neutral = nil
-        // Whatever comes next, the fingers have to open first.
-        openedFingers.removeAll()
+        scrollMode.neutral = nil
+        pinch.clearOpenedFingers()
         switch map[trigger] {
         case .leftButton:
             let count = (time - lastLeftUpTime) < config.doubleClickInterval ? lastClickCount + 1 : 1
@@ -1041,7 +669,6 @@ struct GestureRecognizer {
         }
     }
 
-    /// Ends the active trigger. `asClick` arms double-click timing; preemption and hand loss don't.
     private mutating func deactivate(at time: TimeInterval, asClick: Bool) -> [Action] {
         guard let trigger = active else { return [] }
         active = nil
@@ -1049,10 +676,7 @@ struct GestureRecognizer {
         dragOffset = .zero
         lastPalmY = nil
         lastSpread = nil
-        openedFingers.removeAll()
-        neighbourFrames = 0
-        halfOpenSince = nil
-        clickOpened = false
+        pinch.clearOnDeactivate()
         switch map[trigger] {
         case .leftButton:
             lastLeftUpTime = asClick ? time : -1
@@ -1068,9 +692,9 @@ struct GestureRecognizer {
         switch map[trigger] {
         case .scroll:
             if config.scrollLever {
-                // Curling the fingers doesn't move the knuckles, so neutral can lock at once.
                 guard let knuckles = primary.knuckleCenter,
-                      let offset = leverOffset(knuckles: knuckles, settle: 0, at: time) else { return [] }
+                      let offset = scrollMode.leverOffset(knuckles: knuckles, settle: 0,
+                                                          deadZone: config.scrollDeadZone, at: time) else { return [] }
                 return [.scrollLever(offset: offset)]
             }
             guard let y = primary.palmCenter?.y else { return [] }
@@ -1078,7 +702,6 @@ struct GestureRecognizer {
             guard let previous = lastPalmY else { return [] }
             return [.scrollTravel(dy: y - previous)]
         case .zoom:
-            // Two hands zoom by spread. A one-handed zoom trigger uses vertical palm travel instead.
             if trigger == .twoHandPinch {
                 guard let s = spread(primary, other) else { return [] }
                 defer { lastSpread = s }
@@ -1113,8 +736,6 @@ struct GestureRecognizer {
                 return frozen
             }
             if let frozen = frozenPointer {
-                // Hand escaped the dead zone: start dragging from where the cursor sat, not from
-                // where the hand is now, so there is no visible jump.
                 dragOffset = CGPoint(x: frozen.x - live.x, y: frozen.y - live.y)
                 frozenPointer = nil
             }
@@ -1122,26 +743,17 @@ struct GestureRecognizer {
         }
     }
 
-    /// Hand disappeared for good: let go of everything (but stay paused if paused).
     private mutating func lose() -> Output {
         let actions = deactivate(at: -1, asClick: false)
         pauseHeld = nil
-        pinchSince = nil
-        twoFingersHeld = false
-        posedFrames = 0
-        unposedFrames = 0
-        resetSwipe()
-        readyStart = nil
-        dwellAnchor = nil
-        crossed = false
-        crossedSince = nil
-        uncrossedFrames = 0
-        crossDropped = 0
-        lastCrossTime = nil
+        pinch.clearPendingTimers()
+        twoFingers.reset()
+        swipe.reset()
+        ready.reset()
+        dwellTracker.resetOnLose()
+        cross.reset()
         pointingSince = nil
-        // switchHeld survives: a hand that comes back still crossed mustn't switch straight back out.
-        neutral = nil
-        fistSince = nil
+        scrollMode.clearTransient()
         mode = .idle
         return output(.idle, pointer: nil, actions: actions, label: isPaused ? "Paused" : Mode.idle.rawValue)
     }
@@ -1151,7 +763,7 @@ struct GestureRecognizer {
     private func output(_ mode: Mode, pointer: CGPoint?, actions: [Action], label: String,
                         feedback: Feedback = Feedback()) -> Output {
         Output(mode: mode, pointer: pointer, actions: actions, label: label, events: events, feedback: feedback,
-               trigger: active ?? switchHeld ?? (pointIsForming ? .indexPoint : nil))
+               trigger: active ?? scrollMode.switchHeld ?? (pointIsForming ? .indexPoint : nil))
     }
 
     private static func mode(for action: GestureAction) -> Mode {
