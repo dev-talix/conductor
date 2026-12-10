@@ -44,9 +44,9 @@ struct GestureSettingsView: View {
                     GestureRow(trigger: trigger, hand: preferences.settings.mainHand, action: binding(for: trigger))
                 }
             }
-            Section("Push to talk") {
+            Section("Push to talk / Dictation") {
                 HStack {
-                    Text("Thumb + ring pinch talks to Flo")
+                    Text("Thumb + ring pinch holds Right ⌘")
                     Spacer()
                     Button("Set up") {
                         var map = currentMap
@@ -54,7 +54,7 @@ struct GestureSettingsView: View {
                         setMap(map)
                     }
                 }
-                Caption("Holds Right ⌘, Flo's dictation key, for as long as you pinch. Any push-to-talk app works the same way: pick Hold a key for a gesture and record that app's key. Pressing a modifier on its own records just that key.")
+                Caption("Holds Right ⌘ while pinched for push-to-talk dictation apps. Any dictation or push-to-talk tool works the same way: pick Hold a key on any gesture and record that app's trigger key. Pressing a modifier on its own records just that key.")
             }
             Section("Scroll mode") {
                 HStack {
@@ -172,27 +172,40 @@ private struct GestureRow: View {
 /// Shows the current combo and records a new one from the next key press.
 struct ShortcutRecorder: View {
     @Binding var shortcut: Shortcut
+    /// When true, rejects bare typing keys (such as unmodified A, whose keyCode is 0) and bare
+    /// modifiers so a global hotkey never hijacks normal typing or collides with `unsetKey`.
+    var requireGlobalShortcut = false
     @State private var recording = false
     @State private var monitor: Any?
+    @State private var validationError: String?
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(shortcut == GestureAction.unsetKey ? "Not set" : shortcut.display)
-                .font(.system(.body, design: .monospaced))
-                .frame(minWidth: 80, alignment: .trailing)
-                .foregroundStyle(recording ? .orange : .primary)
-            Button(recording ? "Press keys…" : "Record") { recording ? stop() : start() }
+        VStack(alignment: .trailing, spacing: 2) {
+            HStack(spacing: 8) {
+                Text(!requireGlobalShortcut && shortcut == GestureAction.unsetKey ? "Not set" : shortcut.display)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minWidth: 80, alignment: .trailing)
+                    .foregroundStyle(recording ? .orange : .primary)
+                Button(recording ? "Press keys…" : "Record") { recording ? stop() : start() }
+            }
+            if let validationError {
+                Text(validationError)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
         }
         .onDisappear(perform: stop)
     }
 
     private func start() {
         recording = true
+        validationError = nil
         // A modifier pressed and released on its own (say Right ⌘) records as that key alone, for
         // push-to-talk. Any regular key press records as key plus held modifiers.
         var lonelyModifier: UInt16?
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
             if event.type == .flagsChanged {
+                guard !requireGlobalShortcut else { return nil }
                 guard let modifier = InputController.modifier(for: event.keyCode) else { return nil }
                 let isDown = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                     .contains(Self.appKitFlag(for: modifier.flag))
@@ -212,7 +225,13 @@ struct ShortcutRecorder: View {
             if flags.contains(.option) { cg.insert(.maskAlternate) }
             if flags.contains(.control) { cg.insert(.maskControl) }
             if flags.contains(.shift) { cg.insert(.maskShift) }
-            shortcut = Shortcut(keyCode: event.keyCode, modifiers: cg.rawValue)
+            let candidate = Shortcut(keyCode: event.keyCode, modifiers: cg.rawValue)
+            if requireGlobalShortcut, !HotKey.isValidGlobalShortcut(candidate) {
+                validationError = "Include ⌘, ⌃, ⌥, or use a function key (F1–F12)."
+                return nil
+            }
+            validationError = nil
+            shortcut = candidate
             stop()
             return nil
         }

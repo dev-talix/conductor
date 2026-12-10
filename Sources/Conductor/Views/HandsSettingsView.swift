@@ -2,9 +2,49 @@ import SwiftUI
 
 struct HandsSettingsView: View {
     @ObservedObject var preferences: Preferences
+    var hotKeyError: () -> String? = { nil }
+    @State private var launchAtLogin = LaunchAtLogin.isEnabled
+    @State private var loginError: String?
 
     var body: some View {
         Form {
+            if let locationWarning = AppLocation.warning() {
+                Section("App location") {
+                    Text(locationWarning)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Section("Startup & hotkey") {
+                Toggle("Launch Conductor at login", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { enabled in
+                        loginError = LaunchAtLogin.setEnabled(enabled)
+                        launchAtLogin = LaunchAtLogin.isEnabled
+                    }
+                ))
+                if let loginError {
+                    Text(loginError).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Caption(LaunchAtLogin.statusDescription)
+                }
+                Toggle("Start tracking automatically on launch", isOn: $preferences.settings.startTrackingOnLaunch)
+                Caption("Begins camera tracking as soon as Conductor opens (after initial setup), so hands-free users do not need a mouse to start.")
+                LabeledContent("Toggle tracking shortcut") {
+                    HStack(spacing: 8) {
+                        ShortcutRecorder(shortcut: $preferences.settings.toggleHotKey, requireGlobalShortcut: true)
+                        if preferences.settings.toggleHotKey != HotKey.defaultShortcut {
+                            Button("Default") { preferences.settings.toggleHotKey = HotKey.defaultShortcut }
+                        }
+                    }
+                }
+                if let error = hotKeyError() {
+                    Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Caption("Turns camera tracking on or off from any app. Bind a gesture to Pause / resume in the Gestures tab to pause without turning the camera off.")
+                }
+            }
             Section("Presets") {
                 HStack {
                     ForEach(Preset.allCases) { preset in
@@ -38,10 +78,8 @@ struct HandsSettingsView: View {
                 Toggle("Play sounds", isOn: $preferences.settings.soundCues)
                 Caption("A tick on every click, and a tone when Conductor takes control, gives it back, or pauses. With VoiceOver on, these moments are also announced.")
             }
-            Section("Pausing") {
-                Caption("Bind a gesture to Pause / resume in the Gestures tab to stop all input without turning the camera off. Make the same gesture again to resume. ⌃⌥⌘H turns the camera off completely.")
-            }
         }
         .formStyle(.grouped)
+        .onAppear { launchAtLogin = LaunchAtLogin.isEnabled }
     }
 }

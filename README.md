@@ -26,11 +26,10 @@ Apple's Vision framework tracks your hands on your Mac. Camera images and video 
 4. Hold an open hand still for about half a second to take control. Move your whole hand to aim, then pinch your thumb and index finger to click.
 
 Conductor lives in the menu bar. **Show Preview** displays the hand landmarks and control box.
-Press **Control + Option + Command + H** to turn tracking on or off from any app.
+Press **Control + Option + Command + H** (customizable in **Settings > Hands**) to turn tracking on or off from any app.
 
-> Numerical gesture logs are shared with the developer by default in the released app.
-> Turn off **Settings > Data > Send logs to the developer** to stop uploads.
-> Recording continues locally. [What the logs contain](#data-and-privacy).
+> Diagnostic gesture logs and uploads are off by default.
+> Turn them on in **Settings > Data** if you want to record locally or share anonymous numerical logs to help improve tracking. [What the logs contain](#data-and-privacy).
 
 ## The gestures
 
@@ -58,7 +57,8 @@ The cursor follows your index knuckle, so move your whole hand rather than just 
 - **Your own bindings.** Assign gestures to clicks, shortcuts, held keys, scroll, zoom, pause, or display switching in Settings > Gestures. Give individual apps their own profiles.
 - **Dwell click and presets.** Click by holding the cursor still, choose either hand, and adjust movement with the Standard, Steadier, or Bigger movements presets.
 - **Several displays.** Map your hand to all screens, the main display, the display under the cursor, or the one your head is turned toward. Pointing can switch displays by hand.
-- **Push-to-talk.** Bind a gesture to hold a key. The Gestures tab has a setup option for Flo's Right Command shortcut.
+- **Push-to-talk.** Bind a gesture to hold a key. The Gestures tab has a quick setup option for holding Right Command for push-to-talk dictation.
+- **Launch at login & sleep recovery.** Start Conductor at login and auto-start tracking in **Settings > Hands**. Tracking pauses cleanly during Mac sleep or screen lock and fails over if an external camera disconnects.
 - **Visible feedback.** The cursor ring shows gesture progress. Optional sounds and VoiceOver announcements mark control changes.
 
 See [control and accessibility](docs/user-guide.md#control-and-accessibility),
@@ -66,16 +66,13 @@ See [control and accessibility](docs/user-guide.md#control-and-accessibility),
 
 ## Data and privacy
 
-Every tracking session writes a numerical log in `~/Library/Logs/Conductor/`.
+Diagnostic recording and uploads are both off by default. Turn on **Settings > Data > Record diagnostic logs on this Mac** to write numerical logs in `~/Library/Logs/Conductor/`, or **Send logs to the developer** to share finished logs and gesture-check reports under a random install ID.
 Logs contain hand landmarks, head angles and eye positions, cursor actions, frame timings,
 and settings and device details such as Mac and camera models and display layout.
 They contain no camera images, video, typed text, or app names.
 
-The released app sends finished logs and gesture-check reports to the developer by default,
-filed under a random install ID. Turn off **Settings > Data > Send logs to the developer** to stop uploads.
-This keeps logs local; it does not stop recording or remove files already accepted by the server.
 Local logs are kept for a week or 1 GB, whichever comes first. **Show Logs** opens the folder.
-Source builds without an upload server keep their logs local.
+Source builds without an upload server keep recorded logs local.
 
 Read the [recording format](docs/development.md#gesture-log) and [upload behavior](docs/development.md#uploading-gesture-logs).
 

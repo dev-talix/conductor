@@ -187,7 +187,9 @@ hold. Fingers that look curled or a palm turned edge-on still cannot start a cro
 - Trackpad mode. Settings > Tracking: the cursor moves by hand travel with acceleration instead of
   sitting where your hand is.
 - Push-to-talk. "Hold a key" holds any key while a gesture is held. Settings > Gestures has a
-  one-click setup that holds Right ⌘ for Flo.
+  one-click setup that holds Right ⌘ for push-to-talk dictation.
+- Launch at login and custom hotkey. Settings > Hands lets Conductor start at login, begin tracking
+  automatically on launch, and customize the global toggle shortcut (⌃⌥⌘H by default).
 
 ## Multiple displays
 
@@ -266,11 +268,14 @@ Side-by-side and stacked layouts both work. A few things keep them predictable:
 
 ## Camera and power
 
-Settings > Camera picks the camera, or leaves it on Automatic. After a minute with no hand in view,
-Conductor checks for one only a few times a second until a hand shows up again, except while a
-cruise is scrolling the page. A hand resting low in the picture loses its wrist off the bottom
-edge first; Conductor keeps tracking it for up to two seconds from where the wrist last sat, so a
-dip past the edge doesn't end control. If the picture is
+Settings > Camera picks the camera, or leaves it on Automatic. If the active external camera
+disconnects, Conductor automatically falls back to another connected camera and switches back when
+your preferred camera reconnects. Tracking also pauses during Mac sleep, display sleep, and screen
+lock, resuming automatically on wake if it was active beforehand. After a minute with no hand in
+view, Conductor drops capture frame rate when supported and checks for a hand only a few times a
+second until one appears again, except while a cruise is scrolling the page. A hand resting low in
+the picture loses its wrist off the bottom edge first; Conductor keeps tracking it for up to two
+seconds from where the wrist last sat, so a dip past the edge doesn't end control. If the picture is
 too dark or tracking keeps guessing, the preview and the menu say so.
 
 Capture prefers the camera's supported 420 YUV format, full range first, then video range, with
