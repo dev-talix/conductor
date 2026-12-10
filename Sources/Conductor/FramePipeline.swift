@@ -44,6 +44,9 @@ struct FramePipeline {
     private var relative = RelativePointer()
     private var precision = PrecisionPointer()
     private var scroll = ScrollPolicy()
+    private var physicalYield = PhysicalInputYieldState()
+    private var wasYielding = false
+    private var needsResumeAnchor = false
     private var prefs: Settings
     private var displays: [CGRect] = []
     /// Display UUID to bounds, for the LookPicker's picks. Only used in look mode.
@@ -123,6 +126,35 @@ struct FramePipeline {
         relative.mirrored = snapshot.mirrored
         precision.slowGain = CGFloat(snapshot.slowMoveSpeed)
         scroll.apply(gain: CGFloat(snapshot.scrollGain), momentum: snapshot.momentumScroll)
+        physicalYield.enabled = snapshot.yieldToPhysicalInput
+        physicalYield.yieldOnKeyboard = snapshot.yieldOnTyping
+        physicalYield.gracePeriod = snapshot.physicalYieldSeconds
+        return commands
+    }
+
+    /// Called when real physical mouse, trackpad, or keyboard input is observed while tracking is
+    /// active. Releases any held hand input, clears pending gesture timers, and suppresses hand
+    /// pointer/gestures for the grace period so Conductor never fights direct hardware input.
+    mutating func notePhysicalInput(_ kind: PhysicalInputYieldState.Kind, at time: TimeInterval) -> [InputCommand] {
+        guard physicalYield.record(kind, at: time) else { return [] }
+        let alreadyYielding = wasYielding
+        wasYielding = true
+        needsResumeAnchor = true
+        wasIdle = true
+        filter.reset()
+        relative.reset()
+        precision.reset()
+        heldCursor = nil
+        dragShift = .zero
+        lastPosted = nil
+        if alreadyYielding {
+            _ = recognizer.yieldToPhysicalInput()
+            return []
+        }
+        var commands: [InputCommand] = []
+        for action in recognizer.yieldToPhysicalInput() { commands += self.commands(for: action) }
+        scroll.stop()
+        commands.append(.releaseAll)
         return commands
     }
 
@@ -160,6 +192,9 @@ struct FramePipeline {
         relative.reset()
         precision.reset()
         wasIdle = true
+        wasYielding = false
+        needsResumeAnchor = false
+        physicalYield.reset()
         lastPosted = nil
         heldCursor = nil
         dragShift = .zero
@@ -171,6 +206,21 @@ struct FramePipeline {
     /// only when the pipeline needs it.
     mutating func step(hands: [HandPose], face: FacePose? = nil, at time: TimeInterval,
                        cursorLocation: () -> CGPoint?) -> Output {
+        if physicalYield.isYielding(at: time) {
+            wasYielding = true
+            let idleOut = GestureRecognizer.Output(mode: .paused, pointer: nil, actions: [],
+                                                   label: "Yielded to mouse or keyboard")
+            return Output(recognized: idleOut, cursor: nil, commands: [])
+        }
+        if wasYielding {
+            wasYielding = false
+            // Resync filters, Follow Cursor display target, and cursor anchors once physical input stops.
+            wasIdle = true
+            filter.reset()
+            relative.reset()
+            precision.reset()
+            lastPosted = nil
+        }
         if lookPicker != nil { followLook(face, at: time) }
         // On reacquiring the hand, follow-cursor mode re-targets the display the cursor is on.
         if !hands.isEmpty, wasIdle, prefs.displayMode == .followCursor, displays.count > 1 {
@@ -209,7 +259,19 @@ struct FramePipeline {
                 target = relativeCursor
             } else {
                 let mapper = ScreenMapper(box: box, mirrored: prefs.mirrored, screen: screen)
-                target = DisplayLayout.snap(precision.position(for: smoothed, at: time, mapper: mapper), to: displays)
+                if needsResumeAnchor {
+                    needsResumeAnchor = false
+                    if let live = cursorLocation() {
+                        let snappedLive = DisplayLayout.snap(live, to: displays)
+                        precision.anchor(cursor: snappedLive, hand: smoothed, at: time)
+                        lastPosted = snappedLive
+                        target = snappedLive
+                    } else {
+                        target = DisplayLayout.snap(precision.position(for: smoothed, at: time, mapper: mapper), to: displays)
+                    }
+                } else {
+                    target = DisplayLayout.snap(precision.position(for: smoothed, at: time, mapper: mapper), to: displays)
+                }
             }
             target = holdForClick(target, recognized: recognized)
             cursor = target
