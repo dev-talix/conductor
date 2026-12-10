@@ -19,6 +19,7 @@ final class Engine: @unchecked Sendable {
     /// Nil unless this build carries an upload server; see LogUploader.
     let logUploader: LogUploader?
     private let faceTracker = FaceTracker()
+    private let targeter = AccessibilityTargeter()
     private let input: InputScheduler
     private let snapshots = LatestSnapshot<TrackingSnapshot>()
     private let samplingOwner = SamplingOwnership()
@@ -39,6 +40,7 @@ final class Engine: @unchecked Sendable {
     // Touched only on the camera queue.
     private var pipeline: FramePipeline
     private var prefs: Settings
+    private var cameraQueueTrusted = false
     private var gestureLog: GestureLog?
     /// Logs stay owned until their workers finish, even after tracking stops or rotates them.
     private var finalizingLogs: [GestureLog] = []
@@ -73,6 +75,8 @@ final class Engine: @unchecked Sendable {
 
     /// Bundle ID of the frontmost app, for per-app gesture profiles. Main actor.
     @MainActor var frontmostBundleID: String?
+    /// PID of the last non-Conductor frontmost app, so Dictation targets the user's document app.
+    @MainActor private var frontmostAppPID: pid_t?
 
     @MainActor
     convenience init(state: TrackingState, preferences: Preferences) {
@@ -140,9 +144,104 @@ final class Engine: @unchecked Sendable {
         let settings = preferences.settings
         guard settings.yieldToPhysicalInput, kind != .keyboard || settings.yieldOnTyping else { return }
         input.yieldImmediately(at: now, release: true)
+        targeter.reset()
         camera.queue.async { [self] in
             let commands = pipeline.notePhysicalInput(kind, at: now)
             if !commands.isEmpty { post(commands) }
+        }
+    }
+
+    // MARK: Floating Action Bar Controls
+
+    @MainActor
+    func armClickAction(_ action: Settings.DwellAction) {
+        state.feedback.dwellAction = action
+        camera.queue.async { [self] in
+            pipeline.armClickAction(action)
+        }
+    }
+
+    @MainActor
+    func dropDragLock() {
+        camera.queue.async { [self] in
+            let (commands, events) = pipeline.dropDragLock()
+            submitExternal(commands: commands, events: events)
+        }
+    }
+
+    @MainActor
+    func toggleScrollMode() {
+        camera.queue.async { [self] in
+            let (commands, events) = pipeline.toggleScrollMode()
+            submitExternal(commands: commands, events: events)
+        }
+    }
+
+    @MainActor
+    func toggleHandsFreePause() {
+        camera.queue.async { [self] in
+            let (commands, events) = pipeline.togglePause()
+            submitExternal(commands: commands, events: events)
+        }
+    }
+
+    @MainActor
+    func performShortcut(_ shortcut: Shortcut) {
+        guard shortcut != GestureAction.unsetKey else { return }
+        input.submit([.keyPress(CGKeyCode(shortcut.keyCode), flags: shortcut.flags)])
+    }
+
+    @MainActor
+    func performSystemAction(_ action: GestureRecognizer.SystemAction) {
+        guard state.isRunning, lastKnownTrusted == true else { return }
+        switch action {
+        case .missionControl:
+            AssistiveSystemActions.triggerMissionControl { [weak self] key, flags in
+                self?.input.submit([.keyPress(key, flags: flags)])
+            }
+        case .dictation:
+            let currentFront = NSWorkspace.shared.frontmostApplication
+            let targetPID = (currentFront?.bundleIdentifier != Bundle.main.bundleIdentifier ? currentFront?.processIdentifier : nil)
+                ?? frontmostAppPID
+            AssistiveSystemActions.triggerDictation(
+                frontmostPID: targetPID,
+                canStillDeliver: { [weak self] in
+                    guard let self, self.state.isRunning, self.lastKnownTrusted == true else { return false }
+                    let nowFront = NSWorkspace.shared.frontmostApplication
+                    if let targetPID, let nowFront,
+                       nowFront.bundleIdentifier != Bundle.main.bundleIdentifier,
+                       nowFront.processIdentifier != targetPID {
+                        return false
+                    }
+                    return true
+                },
+                sendShortcut: { [weak self] shortcut in
+                    self?.input.submit([.keyPress(CGKeyCode(shortcut.keyCode), flags: shortcut.flags)])
+                },
+                onUnavailable: { [weak self] message in
+                    self?.state.warning = message
+                    Cues.announce(message)
+                }
+            )
+        case .accessibilityKeyboard:
+            AssistiveSystemActions.openAccessibilityKeyboard()
+        }
+    }
+
+    private func submitExternal(commands: [InputCommand], events: [GestureRecognizer.Event]) {
+        if !commands.isEmpty {
+            input.submit(commands) { [weak self] in
+                guard !events.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    for event in events { self.state.events.send(event) }
+                }
+            }
+        } else if !events.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for event in events { self.state.events.send(event) }
+            }
         }
     }
 
@@ -340,7 +439,10 @@ final class Engine: @unchecked Sendable {
         let trusted = Permissions.accessibilityGranted(prompt: false)
         guard trusted != lastKnownTrusted else { return }
         lastKnownTrusted = trusted
-        camera.queue.async { [self] in post(pipeline.setInputAllowed(trusted)) }
+        camera.queue.async { [self] in
+            cameraQueueTrusted = trusted
+            post(pipeline.setInputAllowed(trusted))
+        }
         state.error = trusted ? nil
             : "Accessibility not granted. Cursor won't move until you allow Conductor in System Settings."
         schedulePermissionTimer(trusted: trusted)
@@ -366,6 +468,7 @@ final class Engine: @unchecked Sendable {
         snapshotTimer?.invalidate()
         snapshotTimer = nil
         input.stop()
+        targeter.reset()
         samplingOwner.cancel()
         permissionTimer?.invalidate()
         permissionTimer = nil
@@ -391,6 +494,7 @@ final class Engine: @unchecked Sendable {
         snapshots.stop()
         snapshotTimer?.invalidate()
         input.stop()
+        targeter.reset()
         samplingOwner.cancel()
         let deadline = Date(timeIntervalSinceNow: max(0, logDrainTimeout))
         let collected = DispatchSemaphore(value: 0)
@@ -457,8 +561,9 @@ final class Engine: @unchecked Sendable {
     /// Fast path for app switches (`⌘Tab`). Skips camera discovery, display queries, and TCC IPC
     /// completely; when no per-app profiles exist, returns immediately.
     @MainActor
-    func updateFrontmostApp(_ bundleID: String?) {
+    func updateFrontmostApp(_ bundleID: String?, pid: pid_t? = nil) {
         frontmostBundleID = bundleID
+        if let pid { frontmostAppPID = pid }
         let snapshot = preferences.settings
         guard !snapshot.appProfiles.isEmpty else {
             if state.activeProfileName != nil { state.activeProfileName = nil }
@@ -513,7 +618,9 @@ final class Engine: @unchecked Sendable {
             post(pipeline.apply(snapshot, map: map, displays: bounds,
                                 cameraMount: resolved.map { ($0.x, $0.display.bounds) },
                                 lookDisplays: Dictionary(uniqueKeysWithValues: layout.map { ($0.uuid, $0.bounds) })))
+            cameraQueueTrusted = trusted
             post(pipeline.setInputAllowed(trusted))
+            if !snapshot.targetMagnetism || !trusted { targeter.reset() }
             publishBox()
             publishTargetDisplay()
             latestSetup = setup
@@ -866,15 +973,25 @@ final class Engine: @unchecked Sendable {
     func processTrackedFrame(hands: [HandPose], face: FacePose? = nil, at now: TimeInterval,
                              generation inputToken: UInt64) -> FramePipeline.Output? {
         guard input.isCurrent(inputToken), !samplingOwner.isOccupied else { return nil }
-        let frame = pipeline.step(hands: hands, face: face, at: now) { input.location() }
+        let target = prefs.targetMagnetism ? targeter.snapshot() : nil
+        let frame = pipeline.step(hands: hands, face: face, accessibleTarget: target, at: now) { input.location() }
+        if let probePoint = frame.unassistedCursor ?? frame.cursor {
+            let probeEnabled = prefs.targetMagnetism && frame.recognized.mode == .point && !frame.recognized.pointerFrozen
+            targeter.requestProbe(at: probePoint, time: now, enabled: probeEnabled, trusted: cameraQueueTrusted)
+        }
         let clicked = frame.commands.contains(where: \.isClick)
         let events = frame.recognized.events
         input.submit(frame.commands, generation: inputToken, frameTime: now) { [weak self] in
             guard clicked || !events.isEmpty else { return }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.state.isRunning, self.input.ownsGeneration(inputToken) else { return }
                 if clicked { self.state.clicks.send() }
-                for event in events { self.state.events.send(event) }
+                for event in events {
+                    if case .systemAction(let action) = event {
+                        self.performSystemAction(action)
+                    }
+                    self.state.events.send(event)
+                }
             }
         }
         return frame

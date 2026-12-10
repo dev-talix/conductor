@@ -177,7 +177,25 @@ hold. Fingers that look curled or a palm turned edge-on still cannot start a cro
   briefly yields hand control (2.5 seconds by default) so Conductor never fights direct input.
   Adjust or disable it in Settings > Hands.
 - Main hand. Right, left, or whichever comes first.
-- Dwell click. Hold the cursor still to click; useful when pinching is hard. Off by default.
+- Dwell click and multi-action dwell. Hold the cursor still to perform Left click, Double click,
+  Right click, Sticky drag, Scroll mode, or toggle the Action Bar. One-shot actions automatically
+  return to Left click after firing. Off by default.
+- Sticky drag (drag lock). Bind a gesture or pick Drag on the floating Action Bar to lock the left
+  mouse button down, move with a relaxed open hand, and tap or dwell again to drop.
+- Target magnetism. On by default: queries macOS Accessibility on a background queue (40 ms timeout)
+  to gently steady slow pointer motion over compact buttons, links, tabs, checkboxes, and window
+  controls. Automatically turns off during drags, click dead zones, text fields, and fast moves.
+- Floating Action Bar. Toggle in the menu bar or Settings > Hands (or bind Action bar to a gesture)
+  for a non-activating floating strip with one-tap or dwell access to Click, 2×, Right click, Sticky
+  drag, Scroll mode, Dictation, On-screen keyboard, Undo, and Pause.
+- Hands-free pause corner. Settings > Hands lets you pick a corner of the control box where holding
+  your hand for 0.8 seconds pauses or resumes hand control without touching a keyboard or pinching.
+- Relative clutch and micro-reach box. In trackpad mode, holding your other hand open (or holding a
+  gesture bound to Clutch) freezes the cursor while you reposition your hand comfortably. The
+  automatic control box also scales down to 15% width/height for desk-resting, wrist-only reach.
+- Colorblind-safe cursor ring. The cursor ring draws high-contrast center glyphs (padlock for sticky
+  drag, pause bars for clutch/hot corner, arrows for scroll/cruise, dots for dwell, checkmark for
+  ready pose) and respects macOS Reduce Motion.
 - Presets. Standard, Steadier (for tremor), and Bigger movements, in Settings > Hands.
 - Pause / resume. Bind a gesture to it to stop input with the camera still on; the same gesture
   resumes.
@@ -326,4 +344,4 @@ background. A lamp in front of you beats a bright window behind you.
 
 ## Limits
 
-Conductor can send keyboard shortcuts and hold keys, but it does not provide text entry or an on-screen keyboard. Display selection uses head angles, not gaze tracking.
+Conductor triggers macOS Dictation and opens macOS's built-in Keyboard Viewer or Accessibility Keyboard for text entry rather than drawing its own keyboard. Display selection uses head angles, not gaze tracking.

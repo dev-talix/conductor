@@ -18,6 +18,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     private var nextHotKeyID: UInt32 = 1
     private var cursorRing: CursorRing?
     private var handMap: HandMap?
+    private var actionPalette: ActionPalette?
     private var cues: Cues?
     private var physicalInputMonitor: PhysicalInputMonitor?
     private let lookCalibration = LookCalibrationController()
@@ -29,6 +30,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     private let hotKeyItem = NSMenuItem(title: "Hotkey: ⌃⌥⌘H", action: nil, keyEquivalent: "")
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let handMapItem = NSMenuItem(title: "Show Hand Map", action: #selector(toggleHandMap), keyEquivalent: "")
+    private let actionBarItem = NSMenuItem(title: "Show Action Bar", action: #selector(toggleActionBar), keyEquivalent: "")
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -47,7 +49,23 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             }
         }
         handMap = HandMap(state: state, preferences: preferences)
+        actionPalette = ActionPalette(state: state, preferences: preferences, engine: engine)
         cues = Cues(state: state, preferences: preferences)
+        state.events
+            .sink { [weak self] event in
+                guard let self else { return }
+                switch event {
+                case .toggleActionMenu:
+                    self.actionPalette?.toggleAtCursor()
+                case .dwellActionReset(let consumed):
+                    if self.preferences.settings.dwellAction == consumed {
+                        self.preferences.settings.dwellAction = .leftClick
+                    }
+                default:
+                    break
+                }
+            }
+            .store(in: &cancellables)
         let monitor = PhysicalInputMonitor { [weak self] kind in
             self?.engine.notePhysicalInput(kind)
         }
@@ -92,13 +110,14 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         engine.uploadLogs()
 
         // Per-app profiles follow the frontmost app through the lightweight fast path.
-        engine.updateFrontmostApp(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        let initialFront = NSWorkspace.shared.frontmostApplication
+        engine.updateFrontmostApp(initialFront?.bundleIdentifier, pid: initialFront?.processIdentifier)
         NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didActivateApplicationNotification)
-            .compactMap { ($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier }
-            .sink { [weak self] bundleID in
-                guard let self, bundleID != Bundle.main.bundleIdentifier else { return }
-                self.engine.updateFrontmostApp(bundleID)
+            .compactMap { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
+            .sink { [weak self] app in
+                guard let self, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+                self.engine.updateFrontmostApp(app.bundleIdentifier, pid: app.processIdentifier)
             }
             .store(in: &cancellables)
 
@@ -330,6 +349,8 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         menu.addItem(preview)
         handMapItem.target = self
         menu.addItem(handMapItem)
+        actionBarItem.target = self
+        menu.addItem(actionBarItem)
         menu.addItem(.separator())
         for (title, action) in [("Setup Assistant…", #selector(showSetup)), ("Calibrate Reach…", #selector(calibrate)),
                                 ("Calibrate Look…", #selector(calibrateLook)), ("Check Gestures…", #selector(checkGestures))] {
@@ -354,6 +375,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         toggleItem.title = state.isRunning ? "Pause Tracking" : "Start Tracking"
         handMapItem.state = preferences.settings.showHandMap ? .on : .off
+        actionBarItem.state = preferences.settings.showActionBar ? .on : .off
         if !state.isRunning {
             statusLine.title = AppLocation.warning() ?? "Tracking is off"
         } else if let problem = state.error ?? state.warning {
@@ -379,6 +401,10 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
 
     @objc private func toggleHandMap() {
         preferences.settings.showHandMap.toggle()
+    }
+
+    @objc private func toggleActionBar() {
+        preferences.settings.showActionBar.toggle()
     }
 
     private func showGestureLogs() {
@@ -438,6 +464,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     }
 
     func shutdown() {
+        actionPalette?.hide()
         physicalInputMonitor?.stop()
         engine.setOnCursorMoved(nil)
         engine.shutdown()

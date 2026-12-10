@@ -22,7 +22,7 @@ final class Cues {
     }
 
     private static func handle(_ event: GestureRecognizer.Event, sounds: Bool) {
-        let (sound, announcement): (String, String) = {
+        let cue: (sound: String, announcement: String)? = {
             switch event {
             case .tookControl: return ("Pop", "Conductor has control")
             case .releasedControl: return ("Bottle", "Conductor released control")
@@ -30,10 +30,15 @@ final class Cues {
             case .resumed: return ("Pop", "Conductor resumed")
             case .scrollModeOn: return ("Morse", "Scroll mode")
             case .scrollModeOff: return ("Pop", "Pointer mode")
+            case .dragLockedOn: return ("Pop", "Drag locked")
+            case .dragLockedOff: return ("Tink", "Dropped")
+            case .toggleActionMenu: return ("Tink", "Action bar")
+            case .dwellActionReset, .systemAction: return nil
             }
         }()
-        if sounds { play(sound) }
-        announce(announcement)
+        guard let cue else { return }
+        if sounds { play(cue.sound) }
+        announce(cue.announcement)
     }
 
     static func announce(_ text: String) {
