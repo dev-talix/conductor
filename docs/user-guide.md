@@ -303,8 +303,10 @@ At the end each gesture gets a verdict. Clear: read on nearly every frame made a
 Weak: read most of the time, or rest comes within a few frames of firing. Refused: missed more than
 hit, or fired at rest, so the current threshold doesn't fit this hand. Where the made and rest
 readings don't overlap the line also gives their midpoint, which is where a threshold for this hand
-would sit. Nothing is applied: the report is saved as `gesture-check-<date>.json` beside the
-gesture logs, and each line is written to the gesture log if it's recording.
+would sit. Click **Apply to Settings** to save those personalized thresholds (including per-finger
+pinch thresholds) for your hand, or close the window to leave your settings unchanged. The report is
+saved as `gesture-check-<date>.json` beside the gesture logs, and you can reset personalized
+thresholds anytime in Settings > Tracking.
 
 Left and right are checked separately because Vision reports which hand it sees and the two differ.
 Each step watches the hand the recognizer would: the one being checked, or the first hand in view

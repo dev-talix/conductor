@@ -303,6 +303,116 @@ enum GestureCheck {
         var results: [Result]
     }
 
+    /// Applies personalized midpoint thresholds from a completed gesture check into `settings`,
+    /// preferring the user's `mainHand` (or combining both hands conservatively when
+    /// `mainHand == .either`). Writes only into `settings.thresholds` so unmeasured fingers keep
+    /// global pinch defaults and "Reset thresholds" cleanly restores every calibrated value.
+    /// Skips any gesture whose measured made/rest gap cannot fit the required hysteresis band.
+    /// Returns how many thresholds were applied.
+    @discardableResult
+    static func apply(_ report: Report, to settings: inout Settings) -> Int {
+        let preferredPrefix: String?
+        switch settings.mainHand {
+        case .right: preferredPrefix = "right-"
+        case .left: preferredPrefix = "left-"
+        case .either: preferredPrefix = nil
+        }
+
+        func matchingResults(suffix: String) -> [Result] {
+            let matching = report.results.filter {
+                $0.verdict != .unseen && $0.suggestedThreshold != nil && $0.id.hasSuffix("-\(suffix)")
+            }
+            if let prefix = preferredPrefix,
+               let chosen = matching.first(where: { $0.id.hasPrefix(prefix) }) {
+                return [chosen]
+            }
+            return matching
+        }
+
+        func suggested(suffix: String) -> Double? {
+            let values = matchingResults(suffix: suffix).compactMap(\.suggestedThreshold)
+            return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        }
+
+        /// Fits `(engage, release)` strictly inside `(madeEdge, restEdge)` for a lower-is-made
+        /// gesture (pinches, two-hand zoom) so made frames engage and rest frames always re-arm.
+        func fitLowerIsMade(results: [Result], minGap: Double, preferredGap: Double,
+                            engageRange: ClosedRange<Double>, releaseRange: ClosedRange<Double>) -> (engage: Double, release: Double)? {
+            let madeEdges = results.compactMap(\.made.high)
+            let restEdges = results.compactMap(\.rest.low)
+            guard let madeEdge = madeEdges.max(), let restEdge = restEdges.min(), madeEdge < restEdge else { return nil }
+            let margin = 0.02
+            let lo = max(madeEdge + margin, engageRange.lowerBound)
+            let hi = min(restEdge - margin, releaseRange.upperBound)
+            guard hi - lo >= minGap else { return nil }
+            let gap = min(preferredGap, hi - lo)
+            let center = (lo + hi) / 2
+            let engage = (center - gap / 2).clamped(to: engageRange)
+            let release = (engage + gap).clamped(to: releaseRange)
+            guard engage > madeEdge, release < restEdge, release - engage >= minGap else { return nil }
+            return (engage, release)
+        }
+
+        /// Fits `(engage, release)` strictly inside `(restEdge, madeEdge)` for a higher-is-made
+        /// gesture (crossed fingers) so made frames engage and rest frames always release.
+        func fitHigherIsMade(results: [Result], minGap: Double, preferredGap: Double,
+                             engageRange: ClosedRange<Double>, releaseRange: ClosedRange<Double>) -> (engage: Double, release: Double)? {
+            let restEdges = results.compactMap(\.rest.high)
+            let madeEdges = results.compactMap(\.made.low)
+            guard let restEdge = restEdges.max(), let madeEdge = madeEdges.min(), restEdge < madeEdge else { return nil }
+            let margin = 0.02
+            let lo = max(restEdge + margin, releaseRange.lowerBound)
+            let hi = min(madeEdge - margin, engageRange.upperBound)
+            guard hi - lo >= minGap else { return nil }
+            let gap = min(preferredGap, hi - lo)
+            let center = (lo + hi) / 2
+            let release = (center - gap / 2).clamped(to: releaseRange)
+            let engage = (release + gap).clamped(to: engageRange)
+            guard release > restEdge, engage < madeEdge, engage - release >= minGap else { return nil }
+            return (engage, release)
+        }
+
+        var applied = 0
+        if let thumbOut = suggested(suffix: "readyPose") {
+            settings.thresholds.openHandThumbOut = thumbOut
+            applied += 1
+        }
+        for pinch in Trigger.pinches {
+            let matches = matchingResults(suffix: pinch.rawValue)
+            if let band = fitLowerIsMade(results: matches, minGap: Settings.minimumPinchGap, preferredGap: 0.18,
+                                         engageRange: 0.1...0.7, releaseRange: 0.2...1.0) {
+                settings.thresholds.setFingerPinch(pinch, engage: band.engage, release: band.release)
+                applied += 1
+            }
+        }
+        let crossMatches = matchingResults(suffix: Trigger.crossedFingers.rawValue)
+        if let band = fitHigherIsMade(results: crossMatches, minGap: 0.05, preferredGap: 0.15,
+                                      engageRange: 0.15...0.7, releaseRange: 0.05...0.65) {
+            settings.thresholds.crossEngage = band.engage
+            settings.thresholds.crossRelease = band.release
+            applied += 1
+        }
+        if let swipe = suggested(suffix: "swipe") {
+            settings.thresholds.swipeDistance = swipe
+            applied += 1
+        }
+        if let pointing = suggested(suffix: Trigger.indexPoint.rawValue) {
+            settings.thresholds.pointingThumbOut = pointing
+            applied += 1
+        }
+        let bothMatches = report.results.filter {
+            $0.id == "both-twoHandPinch" && $0.verdict != .unseen && $0.suggestedThreshold != nil
+        }
+        if let band = fitLowerIsMade(results: bothMatches, minGap: 0.1, preferredGap: 0.2,
+                                     engageRange: 0.25...0.75, releaseRange: 0.35...1.0) {
+            settings.thresholds.twoHandPinchEngage = band.engage
+            settings.thresholds.twoHandPinchRelease = band.release
+            applied += 1
+        }
+        settings = settings.normalized()
+        return applied
+    }
+
     /// Writes the report beside the gesture logs as gesture-check-<date>.json and returns the file.
     static func save(_ report: Report, to directory: URL = GestureLog.directory) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

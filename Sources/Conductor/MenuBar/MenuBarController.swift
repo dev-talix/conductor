@@ -275,7 +275,14 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     /// gesture logs; nothing is changed by it.
     @objc func checkGestures() {
         showPreview()
-        gestureCheck.start(engine: engine, config: GestureRecognizer.Config(preferences.settings)) { report in
+        gestureCheck.start(
+            engine: engine,
+            config: GestureRecognizer.Config(preferences.settings),
+            onApply: { [weak self] report in
+                guard let self else { return 0 }
+                return GestureCheck.apply(report, to: &self.preferences.settings)
+            }
+        ) { report in
             guard let report else { return }
             do {
                 _ = try GestureCheck.save(report)
