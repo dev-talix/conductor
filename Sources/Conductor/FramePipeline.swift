@@ -13,6 +13,8 @@ enum InputCommand: Equatable {
     case keyDown(Shortcut)
     case keyUp(Shortcut)
     case scroll(dy: Int32, flags: CGEventFlags)
+    /// Immediately stops any in-flight cursor glide (for example on clutch or pause entry).
+    case cancelGlide
     /// Let go of every button and key, whatever the pipeline believes is held.
     case releaseAll
 
@@ -31,8 +33,11 @@ enum InputCommand: Equatable {
 struct FramePipeline {
     struct Output {
         var recognized: GestureRecognizer.Output
-        /// Where the cursor was aimed this frame, posted or not.
+        /// Where the cursor was aimed this frame (after magnetism/dead-zone), posted or not.
         var cursor: CGPoint?
+        /// Mapped cursor BEFORE TargetMagnet pull, used for Accessibility hit-testing so magnetism
+        /// cannot keep pulling the AX probe back onto an adjacent button instead of a text field.
+        var unassistedCursor: CGPoint? = nil
         var commands: [InputCommand]
     }
 
@@ -45,7 +50,15 @@ struct FramePipeline {
     private var precision = PrecisionPointer()
     private var scroll = ScrollPolicy()
     private var physicalYield = PhysicalInputYieldState()
+    private var magnet = TargetMagnet()
+    private var hotCorner = HotCornerPauseTracker()
+    /// Prevents a stale `refreshFromMainActor` from re-arming a one-shot dwell action that the
+    /// recognizer already fired before `.dwellActionReset` landed on the main actor.
+    private var consumedOneShotDwell: Settings.DwellAction?
     private var wasYielding = false
+    private var wasClutched = false
+    private var wasPaused = false
+    private var wasDragLocked = false
     private var needsResumeAnchor = false
     private var prefs: Settings
     private var displays: [CGRect] = []
@@ -108,6 +121,9 @@ struct FramePipeline {
         if snapshot.smoothing != prefs.smoothing {
             filter = PointFilter(minCutoff: snapshot.smoothing, beta: Self.filterBeta)
         }
+        if snapshot.dwellAction == .leftClick || snapshot.dwellAction != prefs.dwellAction {
+            consumedOneShotDwell = nil
+        }
         prefs = snapshot
         self.displays = displays
         self.lookDisplays = lookDisplays
@@ -122,7 +138,11 @@ struct FramePipeline {
         relayoutBox()
         var commands: [InputCommand] = []
         for action in recognizer.replaceMap(map) { commands += self.commands(for: action) }
-        recognizer.config = GestureRecognizer.Config(snapshot)
+        var config = GestureRecognizer.Config(snapshot)
+        if let consumed = consumedOneShotDwell, config.dwellAction == consumed {
+            config.dwellAction = .leftClick
+        }
+        recognizer.config = config
         relative.speed = CGFloat(snapshot.trackpadSpeed)
         relative.mirrored = snapshot.mirrored
         precision.slowGain = CGFloat(snapshot.slowMoveSpeed)
@@ -145,6 +165,8 @@ struct FramePipeline {
         filter.reset()
         relative.reset()
         precision.reset()
+        magnet.reset()
+        hotCorner.reset()
         heldCursor = nil
         dragShift = .zero
         lastPosted = nil
@@ -200,8 +222,14 @@ struct FramePipeline {
         filter.reset()
         relative.reset()
         precision.reset()
+        magnet.reset()
+        hotCorner.reset()
+        consumedOneShotDwell = nil
         wasIdle = true
         wasYielding = false
+        wasClutched = false
+        wasPaused = false
+        wasDragLocked = false
         needsResumeAnchor = false
         physicalYield.reset()
         lastPosted = nil
@@ -209,11 +237,39 @@ struct FramePipeline {
         dragShift = .zero
     }
 
+    // MARK: External Assistive Controls
+
+    mutating func armClickAction(_ action: Settings.DwellAction) {
+        consumedOneShotDwell = nil
+        recognizer.armClickAction(action)
+    }
+
+    mutating func dropDragLock() -> ([InputCommand], [GestureRecognizer.Event]) {
+        let (actions, events) = recognizer.dropDragLock()
+        return (actions.flatMap { self.commands(for: $0) }, events)
+    }
+
+    mutating func toggleScrollMode() -> ([InputCommand], [GestureRecognizer.Event]) {
+        let (actions, events) = recognizer.toggleScrollModeExternally()
+        scroll.stop()
+        return (actions.flatMap { self.commands(for: $0) }, events)
+    }
+
+    mutating func togglePause() -> ([InputCommand], [GestureRecognizer.Event]) {
+        let (actions, events) = recognizer.togglePauseExternally()
+        scroll.stop()
+        hotCorner.reset()
+        return (actions.flatMap { self.commands(for: $0) }, events)
+    }
+
     // MARK: Frames
 
-    /// One frame. `face` matters only in look mode. `cursorLocation` is asked for the real cursor
+    /// One frame. `face` matters only in look mode. `accessibleTarget` is the cached background AX
+    /// snapshot (never queried synchronously here). `cursorLocation` is asked for the real cursor
     /// only when the pipeline needs it.
-    mutating func step(hands: [HandPose], face: FacePose? = nil, at time: TimeInterval,
+    mutating func step(hands: [HandPose], face: FacePose? = nil,
+                       accessibleTarget: TargetMagnet.TargetSnapshot? = nil,
+                       at time: TimeInterval,
                        cursorLocation: () -> CGPoint?) -> Output {
         if physicalYield.isYielding(at: time) {
             wasYielding = true
@@ -240,15 +296,85 @@ struct FramePipeline {
             }
         }
         let reacquired = wasIdle && !hands.isEmpty
-        var recognized = recognizer.update(hands: hands, at: time)
+        let wasDragLockedBeforeStep = wasDragLocked
+        // Compute UNCLAMPED box-normalized coordinates upfront so the hot corner only fires when
+        // pushing slightly past the control box corner (never overlapping real screen corners like
+        // Apple menu or Control Center) and never races with a dwell click.
+        let hotCornerNorm: CGPoint? = {
+            guard prefs.hotCornerPause != .none,
+                  !recognizer.isHoldingTrigger,
+                  (!recognizer.inScrollMode || recognizer.scrollModeEnteredExternally),
+                  let p = GestureRecognizer.primaryHand(hands, prefer: prefs.mainHand)?.pointer else { return nil }
+            let viewX = prefs.mirrored ? (1 - p.x) : p.x
+            let viewY = 1 - p.y
+            return CGPoint(
+                x: (viewX - box.minX) / max(box.width, 0.001),
+                y: (viewY - box.minY) / max(box.height, 0.001)
+            )
+        }()
+        let inHotCorner = hotCornerNorm.map {
+            HotCornerPauseTracker.contains($0, corner: prefs.hotCornerPause)
+        } ?? false
+
+        var recognized = recognizer.update(hands: hands, at: time, suppressDwell: inHotCorner)
+        for case .dwellActionReset(let consumed) in recognized.events {
+            consumedOneShotDwell = consumed
+        }
+        var commands: [InputCommand] = []
+
+        // Hands-free hot-corner toggle works in point, paused, waiting, and externally entered
+        // scroll mode. A single missed hand frame clears only hold progress while preserving the
+        // exit latch so parked hands never oscillate.
+        if let norm = hotCornerNorm,
+           (recognized.mode == .point || recognized.mode == .paused || recognized.mode == .waiting
+            || recognizer.scrollModeEnteredExternally),
+           !recognized.feedback.dragLocked {
+            let corner = hotCorner.update(normalizedViewPoint: norm, corner: prefs.hotCornerPause, at: time)
+            recognized.feedback.hotCorner = corner.progress
+            if corner.toggled {
+                if recognizer.scrollModeEnteredExternally {
+                    recognized.events += recognizer.leaveScrollModeExternally()
+                    scroll.stop()
+                    recognized.mode = .point
+                    recognized.label = "Pointer"
+                } else {
+                    let (toggleActions, toggleEvents) = recognizer.togglePauseExternally()
+                    recognized.events += toggleEvents
+                    for action in toggleActions { commands += self.commands(for: action) }
+                    if recognizer.isPaused {
+                        scroll.stop()
+                        recognized.mode = .paused
+                        recognized.pointer = nil
+                        recognized.actions = []
+                        recognized.label = "Paused: push past \(prefs.hotCornerPause.title.lowercased()) corner to resume"
+                    } else {
+                        recognized.mode = .point
+                        recognized.label = "Resumed"
+                    }
+                }
+            }
+        } else {
+            hotCorner.clearHoldProgress()
+        }
+
+        // Entering clutch or pause must immediately stop any in-flight cursor glide.
+        let enteredClutchOrPause = (recognized.feedback.clutched && !wasClutched)
+            || (recognized.mode == .paused && !wasPaused)
+        wasClutched = recognized.feedback.clutched
+        wasPaused = recognized.mode == .paused
+        wasDragLocked = recognized.feedback.dragLocked
+        if inputAllowed, enteredClutchOrPause {
+            commands.append(.cancelGlide)
+        }
+
         wasIdle = recognized.mode == .idle
         measureReach(hands, recognized: recognized, reacquired: reacquired)
         // Before the pointer maps, so this frame's cursor already lands on the new display.
         if inputAllowed {
             for case .switchDisplay(let direction) in recognized.actions { switchDisplay(toward: direction) }
         }
-        var commands: [InputCommand] = []
         var cursor: CGPoint?
+        var unassistedCursor: CGPoint?
         if let pointer = recognized.pointer {
             // Filter in normalized frame space, not pixels. The speed term in One Euro is tuned for
             // units where a fast hand moves about 1.0 per second; in pixels even tremor is hundreds
@@ -282,6 +408,29 @@ struct FramePipeline {
                     target = DisplayLayout.snap(precision.position(for: smoothed, at: time, mapper: mapper), to: displays)
                 }
             }
+            unassistedCursor = target
+            let firedClickOrLock = recognized.actions.contains { action in
+                switch action {
+                case .leftDown, .rightClick, .middleClick: return true
+                default: return false
+                }
+            } || recognized.events.contains(.dragLockedOn)
+            // Keep click / one-shot / sticky-drag lock frames anchored at the already-assisted
+            // pointer spot instead of snapping back to the raw halo coordinate right before clicking.
+            if firedClickOrLock, !wasDragLockedBeforeStep, let pinned = lastPosted {
+                target = pinned
+                recognized.feedback.snappedTarget = nil
+            } else {
+                let suppressMagnet = recognized.mode != .point || recognized.pointerFrozen
+                    || recognized.feedback.dragLocked || recognized.feedback.clutched
+                let assisted = magnet.apply(
+                    to: target, at: time, target: accessibleTarget,
+                    enabled: prefs.targetMagnetism, strength: CGFloat(prefs.magnetStrength),
+                    suppressed: suppressMagnet
+                )
+                target = DisplayLayout.snap(assisted.point, to: displays)
+                recognized.feedback.snappedTarget = assisted.snappedFrame
+            }
             target = holdForClick(target, recognized: recognized)
             cursor = target
             if inputAllowed, lastPosted.map({ target.distance(to: $0) >= Self.minimumMovePixels }) ?? true {
@@ -292,12 +441,17 @@ struct FramePipeline {
             filter.reset()
             relative.reset()
             precision.reset()
+            magnet.reset()
         }
 
         if recognized.mode != .zoom { zoomAccumulator = 0 }
         guard inputAllowed else {
             scroll.stop()
-            return Output(recognized: recognized, cursor: cursor, commands: commands)
+            recognized.events.removeAll {
+                if case .systemAction = $0 { return true }
+                return false
+            }
+            return Output(recognized: recognized, cursor: cursor, unassistedCursor: unassistedCursor, commands: commands)
         }
         for action in recognized.actions { commands += self.commands(for: action) }
         // The recognizer reports .idle while paused once the hand is gone, so the pause goes in too.
@@ -314,7 +468,7 @@ struct FramePipeline {
             recognized.label += ". Open your hand to keep scrolling"
             recognized.feedback.cruiseReady = true
         }
-        return Output(recognized: recognized, cursor: cursor, commands: commands)
+        return Output(recognized: recognized, cursor: cursor, unassistedCursor: unassistedCursor, commands: commands)
     }
 
     /// The page is scrolling on its own (see ScrollPolicy). The Engine keeps frames coming at the

@@ -42,6 +42,13 @@ struct GestureRecognizer {
         case switchDisplay(toward: Direction?)
     }
 
+    /// System-level assistive actions handled away from the frame/input queues.
+    enum SystemAction: Equatable, Sendable {
+        case dictation
+        case accessibilityKeyboard
+        case missionControl
+    }
+
     /// State changes the UI cares about (sounds, VoiceOver, status text). Not input.
     enum Event: Equatable {
         case tookControl
@@ -50,6 +57,11 @@ struct GestureRecognizer {
         case resumed
         case scrollModeOn
         case scrollModeOff
+        case dragLockedOn
+        case dragLockedOff
+        case toggleActionMenu
+        case dwellActionReset(consumed: Settings.DwellAction)
+        case systemAction(SystemAction)
     }
 
     /// Progress values for the cursor ring, each 0...1.
@@ -69,6 +81,16 @@ struct GestureRecognizer {
         var cruiseReady = false
         /// The page is cruising: scrolling on its own after the hand let go.
         var cruising = false
+        /// Sticky drag is holding the left mouse button down while the hand moves freely.
+        var dragLocked = false
+        /// Cursor is temporarily clutched in place so the user can reposition their hand.
+        var clutched = false
+        /// Progress (0...1) toward toggling pause via a screen hot corner.
+        var hotCorner: CGFloat = 0
+        /// Active dwell/one-shot action shown in cursor-ring glyphs and the floating action bar.
+        var dwellAction: Settings.DwellAction = .leftClick
+        /// Non-nil when Accessibility target magnetism is gently assisting aim toward this target.
+        var snappedTarget: CGRect? = nil
     }
 
     struct Output {
@@ -108,6 +130,10 @@ struct GestureRecognizer {
         var dwellClick: Bool
         var dwellTime: TimeInterval
         var dwellRadius: CGFloat
+        var dwellAction: Settings.DwellAction
+        var dwellResetToLeftClick: Bool
+        var relativeClutch: Bool
+        var hotCornerEnabled: Bool
         var mirrored: Bool
         var swipeDistance: CGFloat
         var swipeWindow: TimeInterval = 0.25
@@ -141,6 +167,10 @@ struct GestureRecognizer {
             dwellClick = settings.dwellClick
             dwellTime = settings.dwellTime
             dwellRadius = CGFloat(settings.dwellRadius)
+            dwellAction = settings.dwellAction
+            dwellResetToLeftClick = settings.dwellResetToLeftClick
+            relativeClutch = settings.pointerMode == .relative && settings.relativeClutch
+            hotCornerEnabled = settings.hotCornerPause != .none
             mirrored = settings.mirrored
             swipeDistance = CGFloat(t.swipeDistance)
             minimumFingerLength = CGFloat(t.minimumFingerLength)
@@ -173,10 +203,20 @@ struct GestureRecognizer {
 
     private(set) var mode: Mode = .idle
     private(set) var isPaused = false
+    private(set) var dragLocked = false
     private var active: Trigger?
     /// Whether a trigger (pinch, fist, two fingers, both hands) is held right now.
-    var isHoldingTrigger: Bool { active != nil }
+    var isHoldingTrigger: Bool { active != nil || dragLocked }
     var inScrollMode: Bool { scrollMode.active }
+    var scrollModeEnteredExternally: Bool { scrollMode.active && scrollMode.enteredExternally }
+    /// One-shot click action armed transiently from the floating Action Bar for the next pinch or dwell.
+    private(set) var armedClickAction: Settings.DwellAction?
+    /// True when the active `.leftButton` pinch already consumed its action as a tap/drop.
+    private var pinchConsumedAsTap = false
+    /// When the non-dominant hand first opened as a relative-mode clutch candidate (requires 150 ms hold).
+    private var nonDominantClutchSince: TimeInterval?
+    /// Minimum open-hand hold before non-dominant relative clutch engages.
+    static let relativeClutchHold: TimeInterval = 0.15
 
     private var lastLeftUpTime: TimeInterval = -1
     private var lastClickCount = 1
@@ -211,10 +251,11 @@ struct GestureRecognizer {
     }
 
     /// Swaps the bindings without touching control or pause state (switching apps shouldn't make
-    /// you take control again). Anything held under the old bindings is let go first.
+    /// you take control again). Anything held under the old bindings (including sticky drag) is let go first.
     mutating func replaceMap(_ newMap: GestureMap) -> [Action] {
         guard newMap != map else { return [] }
-        let released = deactivate(at: -1, asClick: false)
+        var released = deactivate(at: -1, asClick: false)
+        released += releaseDragLockIfNeeded()
         if let held = pauseHeld, newMap[held] != .pauseTracking { pauseHeld = nil }
         if let held = scrollMode.switchHeld, newMap[held] != .scrollMode { scrollMode.switchHeld = nil }
         swipe.reset()
@@ -233,15 +274,18 @@ struct GestureRecognizer {
         swipe.reset()
         dwellTracker.clearAnchor(requestRearm: true)
         scrollMode.clearTransient()
-        if let held = active, map[held] == .pauseTracking || map[held] == .scrollMode { return [] }
-        return deactivate(at: -1, asClick: false)
+        var actions = releaseDragLockIfNeeded()
+        if let held = active, map[held] == .pauseTracking || map[held] == .scrollMode { return actions }
+        actions += deactivate(at: -1, asClick: false)
+        return actions
     }
 
     /// Clears active holds, pending pinch/cross/pointing timers, and (when Ready Pose is required)
     /// hands back control so physical mouse/keyboard input never collides with half-formed gestures
     /// or causes the cursor to jump back on resume. Preserves explicit user pause state.
     mutating func yieldToPhysicalInput() -> [Action] {
-        let actions = deactivate(at: -1, asClick: false)
+        var actions = deactivate(at: -1, asClick: false)
+        actions += releaseDragLockIfNeeded()
         pinch.clearPendingTimers()
         twoFingers.reset()
         swipe.reset()
@@ -256,7 +300,67 @@ struct GestureRecognizer {
         return actions
     }
 
-    mutating func update(hands: [HandPose], at time: TimeInterval) -> Output {
+    /// Arms a transient one-shot click/drag mode (from the floating Action Bar) for the next pinch or
+    /// dwell without mutating persisted `config.dwellAction`. Passing `.leftClick` clears transient arming.
+    mutating func armClickAction(_ action: Settings.DwellAction) {
+        armedClickAction = (action == .leftClick) ? nil : action
+    }
+
+    /// Leaves externally entered scroll mode cleanly (for example via the hot corner).
+    mutating func leaveScrollModeExternally() -> [Event] {
+        events.removeAll()
+        guard scrollMode.active else { return [] }
+        leaveScrollMode()
+        dwellTracker.clearAnchor(requestRearm: true)
+        mode = .point
+        return events
+    }
+
+    /// Immediately drops an active sticky drag (for example from the floating Action Bar).
+    mutating func dropDragLock() -> ([Action], [Event]) {
+        events.removeAll()
+        let actions = releaseDragLockIfNeeded()
+        return (actions, events)
+    }
+
+    /// Toggles scroll mode from the floating Action Bar without needing a gesture binding.
+    mutating func toggleScrollModeExternally() -> ([Action], [Event]) {
+        events.removeAll()
+        if scrollMode.active {
+            leaveScrollMode()
+            dwellTracker.clearAnchor(requestRearm: true)
+            mode = .point
+            return ([], events)
+        }
+        var actions = deactivate(at: -1, asClick: false)
+        actions += releaseDragLockIfNeeded()
+        enterScrollMode(heldBy: nil, external: true)
+        mode = .scrollMode
+        return (actions, events)
+    }
+
+    /// Toggles pause state from the hands-free hot corner or Action Bar.
+    mutating func togglePauseExternally() -> ([Action], [Event]) {
+        events.removeAll()
+        if isPaused {
+            isPaused = false
+            hasControl = true
+            events.append(.resumed)
+            dwellTracker.clearAnchor(requestRearm: true)
+            mode = .point
+            return ([], events)
+        }
+        var actions = deactivate(at: -1, asClick: false)
+        actions += releaseDragLockIfNeeded()
+        leaveScrollMode()
+        isPaused = true
+        pauseHeld = nil
+        mode = .paused
+        events.append(.paused)
+        return (actions, events)
+    }
+
+    mutating func update(hands: [HandPose], at time: TimeInterval, suppressDwell: Bool = false) -> Output {
         events.removeAll()
         guard let primary = Self.primaryHand(hands, prefer: config.mainHand) else {
             lostFrames += 1
@@ -291,7 +395,7 @@ struct GestureRecognizer {
         if scrollMode.active {
             return scrollModeUpdate(primary: primary, other: other, at: time)
         }
-        return controlUpdate(primary: primary, other: other, at: time)
+        return controlUpdate(primary: primary, other: other, at: time, suppressDwell: suppressDwell)
     }
 
     // MARK: Control states
@@ -314,7 +418,7 @@ struct GestureRecognizer {
     }
 
     private mutating func pausedUpdate(primary: HandPose, other: HandPose?, at time: TimeInterval) -> Output {
-        if !Trigger.allCases.contains(where: { map[$0] == .pauseTracking }) {
+        if !config.hotCornerEnabled, !Trigger.allCases.contains(where: { map[$0] == .pauseTracking }) {
             return resumeFromPause()
         }
         if Trigger.swipes.contains(where: { map[$0] == .pauseTracking }), primary.isTwoFingerPose {
@@ -347,7 +451,8 @@ struct GestureRecognizer {
         return output(.point, pointer: nil, actions: [], label: "Resumed")
     }
 
-    private mutating func controlUpdate(primary: HandPose, other: HandPose?, at time: TimeInterval) -> Output {
+    private mutating func controlUpdate(primary: HandPose, other: HandPose?, at time: TimeInterval,
+                                        suppressDwell: Bool = false) -> Output {
         if !config.requireReadyPose { hasControl = true }
 
         if twoFingers.held, active == nil || active == .twoFingers {
@@ -383,26 +488,62 @@ struct GestureRecognizer {
         }
 
         let action = active.map { map[$0] } ?? .none
-        let pointer = pointerOutput(primary: primary, action: action)
+        let nonDominantCandidate = config.relativeClutch && active == nil && !dragLocked
+            && primary.chirality != .unknown
+            && other.map {
+                $0.chirality != .unknown && $0.chirality != primary.chirality
+                    && $0.isOpenHand(thumbOut: config.openHandThumbOut)
+            } == true
+            && !isEngaged(.twoHandPinch, primary: primary, other: other, holding: false)
+        let nonDominantClutch: Bool
+        if nonDominantCandidate {
+            let since = nonDominantClutchSince ?? time
+            nonDominantClutchSince = since
+            nonDominantClutch = time - since >= Self.relativeClutchHold
+        } else {
+            nonDominantClutchSince = nil
+            nonDominantClutch = false
+        }
+        let clutched = action == .clutch || nonDominantClutch
+
+        let pointer = clutched ? nil : pointerOutput(primary: primary, action: action)
         var feedback = Feedback(pinch: pinch.feedback(primary, active: active, map: map, config: config),
-                                scrollDirection: Self.scrollDirection(of: actions))
+                                scrollDirection: Self.scrollDirection(of: actions),
+                                dragLocked: dragLocked,
+                                clutched: clutched,
+                                dwellAction: armedClickAction ?? config.dwellAction)
         if active == .indexPoint {
             feedback.point = 1
         } else if pointIsForming, let since = pointingSince {
             feedback.point = min(1, CGFloat((time - since) / config.pointHold))
         }
 
-        if config.dwellClick, active == nil, !crossIsForming, !pointIsForming, let live = primary.pointer {
-            let (dwellActions, progress) = dwellTracker.update(at: live, time: time, config: config)
-            actions += dwellActions
+        if config.dwellClick, !suppressDwell, active == nil, !clutched, !crossIsForming, !pointIsForming, let live = primary.pointer {
+            let (fired, progress) = dwellTracker.update(at: live, time: time, config: config)
+            if fired {
+                actions += performDwellAction()
+                feedback.dragLocked = dragLocked
+                feedback.dwellAction = armedClickAction ?? config.dwellAction
+                if scrollMode.active { return scrollModeEntered(actions: actions) }
+            }
             feedback.dwell = progress
         } else {
-            dwellTracker.clearAnchor(requestRearm: active != nil)
+            dwellTracker.clearAnchor(requestRearm: active != nil || clutched)
         }
 
-        mode = Self.mode(for: action)
-        let label = active.map { "\($0.title): \(map[$0].title)" }
-            ?? (pointIsForming ? "\(Trigger.indexPoint.title): hold…" : Mode.point.rawValue)
+        mode = dragLocked && active == nil ? .drag : Self.mode(for: action)
+        let label: String
+        if clutched {
+            label = "Clutch: reposition your hand"
+        } else if let active {
+            label = "\(active.title): \(map[active].title)"
+        } else if dragLocked {
+            label = "Sticky drag: tap or dwell to drop"
+        } else if pointIsForming {
+            label = "\(Trigger.indexPoint.title): hold…"
+        } else {
+            label = Mode.point.rawValue
+        }
         var out = output(mode, pointer: pointer, actions: actions, label: label, feedback: feedback)
         out.pointerFrozen = pointer != nil && frozenPointer != nil
         return out
@@ -467,8 +608,9 @@ struct GestureRecognizer {
         mode = .scrollMode
         dwellTracker.clearAnchor(requestRearm: true)
         var actions = deactivate(at: -1, asClick: false)
+        actions += releaseDragLockIfNeeded()
         let switches = Trigger.allCases.filter { map[$0] == .scrollMode }
-        guard !switches.isEmpty else { return scrollModeLeft(actions: actions) }
+        guard !switches.isEmpty || scrollMode.enteredExternally else { return scrollModeLeft(actions: actions) }
         if Trigger.swipes.contains(where: { map[$0] == .scrollMode }), primary.isTwoFingerPose {
             if let fired = swipe.detect(primary, config: config, at: time), map[fired] == .scrollMode {
                 return scrollModeLeft(actions: actions)
@@ -505,17 +647,34 @@ struct GestureRecognizer {
         }
         guard let offset = scrollMode.leverOffset(knuckles: knuckles, settle: config.neutralSettle,
                                                   deadZone: config.scrollDeadZone, at: time) else {
+            scrollMode.externalRestSince = nil
             return output(.scrollMode, pointer: nil, actions: actions, label: "Scroll mode: rest your hand")
+        }
+        // When entered from Dwell or the Action Bar (where a user may not be able to make a fist),
+        // resting motionless inside the lever dead zone for 2 seconds exits back to pointer mode.
+        if scrollMode.enteredExternally {
+            if offset == 0 {
+                let since = scrollMode.externalRestSince ?? time
+                scrollMode.externalRestSince = since
+                if time - since >= ScrollModeTracker.externalRestExitHold {
+                    return scrollModeLeft(actions: actions)
+                }
+            } else {
+                scrollMode.externalRestSince = nil
+            }
         }
         actions.append(.scrollLever(offset: offset))
         let direction = Self.scrollDirection(of: actions)
-        let label = ["Scroll mode: scrolling up", "Scroll mode: at rest", "Scroll mode: scrolling down"][direction + 1]
+        let restLabel = scrollMode.enteredExternally
+            ? "Scroll mode: hold still to exit, or move up/down"
+            : "Scroll mode: at rest"
+        let label = ["Scroll mode: scrolling up", restLabel, "Scroll mode: scrolling down"][direction + 1]
         return output(.scrollMode, pointer: nil, actions: actions, label: label,
                       feedback: Feedback(scrollDirection: direction))
     }
 
-    private mutating func enterScrollMode(heldBy trigger: Trigger?) {
-        scrollMode.enter(heldBy: trigger)
+    private mutating func enterScrollMode(heldBy trigger: Trigger?, external: Bool = false) {
+        scrollMode.enter(heldBy: trigger, external: external)
         events.append(.scrollModeOn)
     }
 
@@ -543,21 +702,158 @@ struct GestureRecognizer {
 
     private mutating func tapActions(for trigger: Trigger) -> [Action] {
         switch map[trigger] {
-        case .leftButton: return [.leftDown(clickCount: 1), .leftUp(clickCount: 1)]
-        case .rightClick: return [.rightClick]
-        case .middleClick: return [.middleClick]
-        case .shortcut(let s): return s == GestureAction.unsetKey ? [] : [.shortcut(s)]
+        case .leftButton:
+            if dragLocked { return releaseDragLockIfNeeded() }
+            if let armed = consumeArmedClickIfPresent() { return executeOneShotClick(armed) }
+            return [.leftDown(clickCount: 1), .leftUp(clickCount: 1)]
         case .holdKey(let s): return s == GestureAction.unsetKey ? [] : [.keyDown(s), .keyUp(s)]
         case .pauseTracking:
+            let released = releaseDragLockIfNeeded()
             isPaused = true
             events.append(.paused)
-            return []
+            return released
         case .scrollMode:
+            let released = releaseDragLockIfNeeded()
             enterScrollMode(heldBy: nil)
-            return []
+            return released
         case .switchDisplay: return [.switchDisplay(toward: nil)]
-        case .scroll, .zoom, .none: return []
+        case .scroll, .zoom, .clutch, .none: return []
+        default:
+            return performSharedTapAction(map[trigger])
         }
+    }
+
+    private mutating func performSharedTapAction(_ action: GestureAction) -> [Action] {
+        switch action {
+        case .doubleClick:
+            // Drop any active sticky drag first so dragLocked and the physical button stay in sync.
+            var out = releaseDragLockIfNeeded()
+            out += [.leftDown(clickCount: 1), .leftUp(clickCount: 1), .leftDown(clickCount: 2), .leftUp(clickCount: 2)]
+            return out
+        case .rightClick:
+            return [.rightClick]
+        case .middleClick:
+            return [.middleClick]
+        case .dragLock:
+            return toggleDragLock()
+        case .shortcut(let s):
+            return s == GestureAction.unsetKey ? [] : [.shortcut(s)]
+        case .actionMenu:
+            events.append(.toggleActionMenu)
+            return []
+        case .dictation:
+            events.append(.systemAction(.dictation))
+            return []
+        case .accessibilityKeyboard:
+            events.append(.systemAction(.accessibilityKeyboard))
+            return []
+        case .missionControl:
+            events.append(.systemAction(.missionControl))
+            return []
+        case .undo:
+            return [.shortcut(Shortcut(keyCode: 6, modifiers: CGEventFlags.maskCommand.rawValue))]
+        case .copy:
+            return [.shortcut(Shortcut(keyCode: 8, modifiers: CGEventFlags.maskCommand.rawValue))]
+        case .paste:
+            return [.shortcut(Shortcut(keyCode: 9, modifiers: CGEventFlags.maskCommand.rawValue))]
+        case .escape:
+            return [.shortcut(Shortcut(keyCode: 53, modifiers: 0))]
+        case .returnKey:
+            return [.shortcut(Shortcut(keyCode: 36, modifiers: 0))]
+        default:
+            return []
+        }
+    }
+
+    private mutating func performDwellAction() -> [Action] {
+        let wasTransient = armedClickAction != nil
+        let effective = armedClickAction ?? config.dwellAction
+        if wasTransient { armedClickAction = nil }
+        if dragLocked, effective == .leftClick || effective == .dragLock {
+            let actions = releaseDragLockIfNeeded()
+            if !wasTransient, config.dwellResetToLeftClick, config.dwellAction != .leftClick {
+                resetPersistedDwellToLeftClick(consumed: config.dwellAction)
+            }
+            return actions
+        }
+        switch effective {
+        case .leftClick:
+            return [.leftDown(clickCount: 1), .leftUp(clickCount: 1)]
+        case .doubleClick:
+            if !wasTransient, config.dwellResetToLeftClick { resetPersistedDwellToLeftClick(consumed: .doubleClick) }
+            var out = releaseDragLockIfNeeded()
+            out += [.leftDown(clickCount: 1), .leftUp(clickCount: 1), .leftDown(clickCount: 2), .leftUp(clickCount: 2)]
+            return out
+        case .rightClick:
+            if !wasTransient, config.dwellResetToLeftClick { resetPersistedDwellToLeftClick(consumed: .rightClick) }
+            return [.rightClick]
+        case .dragLock:
+            let actions = toggleDragLock()
+            if dragLocked, !wasTransient, config.dwellResetToLeftClick {
+                resetPersistedDwellToLeftClick(consumed: .dragLock)
+            }
+            return actions
+        case .scrollMode:
+            let released = releaseDragLockIfNeeded()
+            if !wasTransient, config.dwellResetToLeftClick { resetPersistedDwellToLeftClick(consumed: .scrollMode) }
+            enterScrollMode(heldBy: nil, external: true)
+            return released
+        case .actionMenu:
+            if !wasTransient, config.dwellResetToLeftClick { resetPersistedDwellToLeftClick(consumed: .actionMenu) }
+            events.append(.toggleActionMenu)
+            return []
+        }
+    }
+
+    private mutating func consumeArmedClickIfPresent() -> Settings.DwellAction? {
+        guard let armed = armedClickAction else { return nil }
+        armedClickAction = nil
+        return armed
+    }
+
+    private mutating func executeOneShotClick(_ action: Settings.DwellAction) -> [Action] {
+        switch action {
+        case .doubleClick:
+            var out = releaseDragLockIfNeeded()
+            out += [.leftDown(clickCount: 1), .leftUp(clickCount: 1), .leftDown(clickCount: 2), .leftUp(clickCount: 2)]
+            return out
+        case .rightClick:
+            return [.rightClick]
+        case .dragLock:
+            return toggleDragLock()
+        case .scrollMode:
+            let released = releaseDragLockIfNeeded()
+            enterScrollMode(heldBy: nil, external: true)
+            return released
+        case .actionMenu:
+            events.append(.toggleActionMenu)
+            return []
+        case .leftClick:
+            return [.leftDown(clickCount: 1), .leftUp(clickCount: 1)]
+        }
+    }
+
+    private mutating func resetPersistedDwellToLeftClick(consumed: Settings.DwellAction) {
+        config.dwellAction = .leftClick
+        events.append(.dwellActionReset(consumed: consumed))
+    }
+
+    private mutating func toggleDragLock() -> [Action] {
+        if dragLocked {
+            dragLocked = false
+            events.append(.dragLockedOff)
+            return [.leftUp(clickCount: 1)]
+        }
+        dragLocked = true
+        events.append(.dragLockedOn)
+        return [.leftDown(clickCount: 1)]
+    }
+
+    private mutating func releaseDragLockIfNeeded() -> [Action] {
+        guard dragLocked else { return [] }
+        dragLocked = false
+        events.append(.dragLockedOff)
+        return [.leftUp(clickCount: 1)]
     }
 
     // MARK: Trigger detection
@@ -642,30 +938,41 @@ struct GestureRecognizer {
         lastSpread = spread(primary, other)
         scrollMode.neutral = nil
         pinch.clearOpenedFingers()
+        pinchConsumedAsTap = false
         switch map[trigger] {
         case .leftButton:
+            if dragLocked {
+                pinchConsumedAsTap = true
+                armedClickAction = nil
+                return releaseDragLockIfNeeded()
+            }
+            if let armed = consumeArmedClickIfPresent() {
+                pinchConsumedAsTap = true
+                return executeOneShotClick(armed)
+            }
             let count = (time - lastLeftUpTime) < config.doubleClickInterval ? lastClickCount + 1 : 1
             lastClickCount = count
             frozenPointer = primary.pointer
             dragOffset = .zero
             return [.leftDown(clickCount: count)]
-        case .rightClick: return [.rightClick]
-        case .middleClick: return [.middleClick]
-        case .shortcut(let s): return s == GestureAction.unsetKey ? [] : [.shortcut(s)]
         case .holdKey(let s): return s == GestureAction.unsetKey ? [] : [.keyDown(s)]
         case .pauseTracking:
+            let released = releaseDragLockIfNeeded()
             isPaused = true
             pauseHeld = trigger
             active = nil
             events.append(.paused)
-            return []
+            return released
         case .scrollMode:
+            let released = releaseDragLockIfNeeded()
             enterScrollMode(heldBy: trigger)
             active = nil
-            return []
+            return released
         case .switchDisplay:
             return [.switchDisplay(toward: trigger == .indexPoint ? pointDirection(primary) : nil)]
-        case .scroll, .zoom, .none: return []
+        case .scroll, .zoom, .clutch, .none: return []
+        default:
+            return performSharedTapAction(map[trigger])
         }
     }
 
@@ -679,6 +986,10 @@ struct GestureRecognizer {
         pinch.clearOnDeactivate()
         switch map[trigger] {
         case .leftButton:
+            if pinchConsumedAsTap {
+                pinchConsumedAsTap = false
+                return []
+            }
             lastLeftUpTime = asClick ? time : -1
             return [.leftUp(clickCount: lastClickCount)]
         case .holdKey(let s):
@@ -726,12 +1037,14 @@ struct GestureRecognizer {
 
     private mutating func pointerOutput(primary: HandPose, action: GestureAction) -> CGPoint? {
         guard let live = primary.pointer else { return nil }
+        if action == .clutch { return nil }
         switch action.shape {
         case .motion:
             return nil
         case .inert, .tap:
             return live
         case .button:
+            if pinchConsumedAsTap { return live }
             if let frozen = frozenPointer, live.distance(to: frozen) < config.pinchDeadZone {
                 return frozen
             }
@@ -744,8 +1057,10 @@ struct GestureRecognizer {
     }
 
     private mutating func lose() -> Output {
-        let actions = deactivate(at: -1, asClick: false)
+        var actions = deactivate(at: -1, asClick: false)
+        actions += releaseDragLockIfNeeded()
         pauseHeld = nil
+        nonDominantClutchSince = nil
         pinch.clearPendingTimers()
         twoFingers.reset()
         swipe.reset()

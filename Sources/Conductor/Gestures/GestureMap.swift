@@ -66,8 +66,13 @@ struct Shortcut: Codable, Equatable, Hashable {
 enum GestureAction: Codable, Equatable, Hashable {
     case none
     case leftButton
+    case doubleClick
     case rightClick
     case middleClick
+    /// Toggles sticky left-button hold so you can drag with a relaxed hand and tap/dwell to drop.
+    case dragLock
+    /// Holds the cursor still while the trigger is held so you can reposition your hand in relative mode.
+    case clutch
     case scroll
     case zoom
     case shortcut(Shortcut)
@@ -79,14 +84,30 @@ enum GestureAction: Codable, Equatable, Hashable {
     /// Moves the control box to another display, for when the head can't tell the screens apart.
     /// On the pointing sign the finger picks the display; on anything else it's the next one.
     case switchDisplay
+    /// Shows or hides the non-activating floating assistive action bar.
+    case actionMenu
+    /// Starts or stops macOS Dictation in the frontmost app.
+    case dictation
+    /// Opens macOS Keyboard Viewer or Accessibility Keyboard.
+    case accessibilityKeyboard
+    /// Opens macOS Mission Control.
+    case missionControl
+    case undo
+    case copy
+    case paste
+    case escape
+    case returnKey
 
     enum Shape { case button, tap, motion, inert }
 
     var shape: Shape {
         switch self {
         case .none: return .inert
-        case .leftButton, .holdKey: return .button
-        case .rightClick, .middleClick, .shortcut, .pauseTracking, .scrollMode, .switchDisplay: return .tap
+        case .leftButton, .holdKey, .clutch: return .button
+        case .doubleClick, .rightClick, .middleClick, .dragLock, .shortcut, .pauseTracking, .scrollMode,
+             .switchDisplay, .actionMenu, .dictation, .accessibilityKeyboard, .missionControl,
+             .undo, .copy, .paste, .escape, .returnKey:
+            return .tap
         case .scroll, .zoom: return .motion
         }
     }
@@ -95,8 +116,11 @@ enum GestureAction: Codable, Equatable, Hashable {
         switch self {
         case .none: return "Nothing"
         case .leftButton: return "Click / drag"
+        case .doubleClick: return "Double click"
         case .rightClick: return "Right click"
         case .middleClick: return "Middle click"
+        case .dragLock: return "Sticky drag (lock / drop)"
+        case .clutch: return "Hold cursor (clutch)"
         case .scroll: return "Scroll"
         case .zoom: return "Zoom"
         case .shortcut(let s): return "Shortcut \(s.display)"
@@ -104,6 +128,15 @@ enum GestureAction: Codable, Equatable, Hashable {
         case .scrollMode: return "Scroll mode on / off"
         case .holdKey(let s): return "Hold \(s.display)"
         case .switchDisplay: return "Switch display"
+        case .actionMenu: return "Action bar (show / hide)"
+        case .dictation: return "Dictation (start / stop)"
+        case .accessibilityKeyboard: return "On-screen keyboard"
+        case .missionControl: return "Mission Control"
+        case .undo: return "Undo (⌘Z)"
+        case .copy: return "Copy (⌘C)"
+        case .paste: return "Paste (⌘V)"
+        case .escape: return "Escape"
+        case .returnKey: return "Return"
         }
     }
 
@@ -111,7 +144,10 @@ enum GestureAction: Codable, Equatable, Hashable {
 
     /// The pickable kinds. Key actions carry no key here; the UI fills it in with the recorder.
     static let menuChoices: [GestureAction] = [
-        .leftButton, .rightClick, .middleClick, .scroll, .zoom, .shortcut(unsetKey), .holdKey(unsetKey), .switchDisplay, .scrollMode, .pauseTracking, .none,
+        .leftButton, .doubleClick, .rightClick, .middleClick, .dragLock, .clutch,
+        .scroll, .scrollMode, .zoom, .actionMenu, .dictation, .accessibilityKeyboard,
+        .missionControl, .undo, .copy, .paste, .escape, .returnKey,
+        .shortcut(unsetKey), .holdKey(unsetKey), .switchDisplay, .pauseTracking, .none,
     ]
 
     /// The key a shortcut or hold-key action carries.
