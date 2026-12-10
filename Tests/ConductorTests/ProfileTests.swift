@@ -18,11 +18,53 @@ final class PresetTests: XCTestCase {
         XCTAssertEqual(s, Settings())
     }
 
-    func testEveryPresetKeepsReleaseAboveEngage() {
-        var s = Settings()
+    func testEveryPresetKeepsReleaseAboveEngageAndRoundTripsThroughStandard() {
         for preset in Preset.allCases {
+            var s = Settings()
+            var customMap = GestureMap.standard
+            customMap[.littlePinch] = .dictation
+            s.gestureMap = customMap
+            s.calibratedBox = CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.4)
+
             preset.apply(to: &s)
             XCTAssertGreaterThan(s.pinchRelease, s.pinchEngage, preset.title)
+            XCTAssertEqual(Preset.matching(s), preset, "matching must recognize \(preset.title)")
+            XCTAssertEqual(s.gestureMap, customMap, "presets must not overwrite custom gesture bindings")
+            XCTAssertEqual(s.calibratedBox, CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.4))
+
+            Preset.standard.apply(to: &s)
+            var expected = Settings()
+            expected.gestureMap = customMap
+            expected.calibratedBox = CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.4)
+            XCTAssertEqual(s, expected, "Standard must cleanly undo \(preset.title)")
+        }
+    }
+
+    func testDwellOnlyAndLowEffortProfilesConfigureAssistiveDefaults() {
+        var dwell = Settings()
+        Preset.dwellOnly.apply(to: &dwell)
+        XCTAssertTrue(dwell.dwellClick)
+        XCTAssertTrue(dwell.showActionBar)
+        XCTAssertTrue(dwell.targetMagnetism)
+        XCTAssertEqual(dwell.hotCornerPause, .topRight)
+
+        var rsi = Settings()
+        Preset.lowEffort.apply(to: &rsi)
+        XCTAssertLessThanOrEqual(rsi.boxWidth, 0.25)
+        XCTAssertTrue(rsi.showActionBar)
+        XCTAssertTrue(rsi.targetMagnetism)
+        XCTAssertGreaterThan(rsi.pinchEngage, Settings().pinchEngage)
+    }
+
+    func testTrackingComfortMappingsRoundTripCleanly() {
+        for level in TrackingComfort.Steadiness.allCases {
+            XCTAssertEqual(TrackingComfort.Steadiness.nearest(to: level.smoothingHz), level)
+        }
+        for ease in TrackingComfort.ClickEase.allCases {
+            var s = Settings()
+            ease.apply(to: &s)
+            XCTAssertEqual(TrackingComfort.ClickEase.nearest(to: s.pinchEngage), ease)
+            XCTAssertGreaterThanOrEqual(s.pinchRelease - s.pinchEngage, Settings.minimumPinchGap)
         }
     }
 
