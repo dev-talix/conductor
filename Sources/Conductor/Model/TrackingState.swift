@@ -33,6 +33,10 @@ final class TrackingState: ObservableObject {
     @Published var feedback = GestureRecognizer.Feedback()
     /// The trigger held or forming, for the preview's gesture panel.
     @Published var activeTrigger: Trigger?
+    /// The effective gesture bindings for the frontmost app, shown in the preview panel.
+    @Published var activeGestureMap = GestureMap.standard
+    /// Name of the active per-app profile, or nil when Everywhere bindings apply.
+    @Published var activeProfileName: String?
     /// Fires once per click Conductor sends (left, right, middle, dwell).
     let clicks = PassthroughSubject<Void, Never>()
     let events = PassthroughSubject<GestureRecognizer.Event, Never>()

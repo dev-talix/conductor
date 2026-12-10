@@ -306,9 +306,7 @@ enum GestureCheck {
     /// Writes the report beside the gesture logs as gesture-check-<date>.json and returns the file.
     static func save(_ report: Report, to directory: URL = GestureLog.directory) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        let url = directory.appending(path: "gesture-check-\(formatter.string(from: report.date)).json")
+        let url = directory.appending(path: "gesture-check-\(GestureLog.filenameTimestamp(for: report.date)).json")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601

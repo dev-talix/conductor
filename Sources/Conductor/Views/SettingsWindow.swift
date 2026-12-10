@@ -7,7 +7,8 @@ import SwiftUI
 final class SettingsWindowController: NSWindowController {
     static let width: CGFloat = 540
 
-    init(preferences: Preferences, calibrate: @escaping () -> Void, calibrateLook: @escaping () -> Void, data: DataSettingsView) {
+    init(preferences: Preferences, hotKeyError: @escaping () -> String? = { nil },
+         calibrate: @escaping () -> Void, calibrateLook: @escaping () -> Void, data: DataSettingsView) {
         let tabs = NSTabViewController()
         tabs.tabStyle = .toolbar
 
@@ -15,7 +16,7 @@ final class SettingsWindowController: NSWindowController {
             ("Tracking", "hand.raised", AnyView(TrackingSettingsView(preferences: preferences, calibrate: calibrate)), 680),
             ("Displays", "display.2", AnyView(DisplaySettingsView(preferences: preferences, calibrateLook: calibrateLook)), 560),
             ("Gestures", "hand.tap", AnyView(GestureSettingsView(preferences: preferences)), 660),
-            ("Hands", "hand.wave", AnyView(HandsSettingsView(preferences: preferences)), 660),
+            ("Hands", "hand.wave", AnyView(HandsSettingsView(preferences: preferences, hotKeyError: hotKeyError)), 720),
             ("Camera", "web.camera", AnyView(CameraSettingsView(preferences: preferences)), 420),
             ("Data", "waveform", AnyView(data), 620),
         ]

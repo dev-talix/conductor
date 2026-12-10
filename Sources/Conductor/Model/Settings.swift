@@ -26,9 +26,15 @@ struct Settings: Codable, Equatable, Sendable {
     var showCursorRing = true
     var showHandMap = false
     var soundCues = false
+    /// Record numerical gesture logs locally in ~/Library/Logs/Conductor while tracking runs.
+    var recordLogs = false
     /// Send finished gesture logs and check reports to the developer (see LogUploader). Off keeps
     /// them on this Mac.
-    var uploadLogs = true
+    var uploadLogs = false
+    /// Start tracking automatically as soon as Conductor launches.
+    var startTrackingOnLaunch = false
+    /// Global shortcut that toggles tracking on or off from any app.
+    var toggleHotKey = HotKey.defaultShortcut
     var pointerMode = PointerMode.absolute
     var trackpadSpeed = 1.0
     /// How far slow moves carry the cursor in the absolute mode, as a fraction. 1 turns it off.
@@ -67,21 +73,33 @@ struct Settings: Codable, Equatable, Sendable {
         if pinchEngage > release - Self.minimumPinchGap { pinchEngage = release - Self.minimumPinchGap }
     }
 
-    /// Repairs what a stored copy may get wrong: a pinch gap that's too small, and gesture maps
-    /// saved before newer triggers existed (they get those triggers' defaults).
+    /// The click dead zone's default before recorded clicks showed it turning them into drags.
+    /// The blob stores every key, so a copy saved back then still holds it.
+    static let retiredPinchDeadZone = 0.012
+
+    /// Repairs what a stored copy may get wrong: a pinch gap that's too small, gesture maps
+    /// saved before newer triggers existed (they get those triggers' defaults), a calibrated box
+    /// the hand can't cover (see ControlBox.fitted; the automatic box stands in), and a click dead
+    /// zone still at its retired default.
     func normalized() -> Settings {
         var settings = self
         settings.setPinchEngage(pinchEngage)
+        settings.calibratedBox = calibratedBox.flatMap(ControlBox.fitted)
+        if pinchDeadZone == Self.retiredPinchDeadZone { settings.pinchDeadZone = Settings().pinchDeadZone }
+        if !HotKey.isValidGlobalShortcut(settings.toggleHotKey) { settings.toggleHotKey = HotKey.defaultShortcut }
         settings.gestureMap.addMissingTriggers()
         for id in settings.appProfiles.keys { settings.appProfiles[id]?.map.addMissingTriggers() }
         return settings
     }
 
-    /// Decodes stored settings over the defaults one key at a time. A key missing from the store
-    /// keeps its default, so adding a setting doesn't reset the others. A value that no longer
-    /// decodes, like a look model saved in an older format, also keeps its default. Nil if the
-    /// data isn't a JSON object at all.
+    /// Decodes stored settings over the defaults. Uses a fast single-pass decode when all keys
+    /// match, falling back to key-by-key merge so adding or changing a setting never resets the
+    /// rest. Nil if the data isn't a JSON object at all.
     init?(stored data: Data) {
+        if let decoded = try? JSONDecoder().decode(Settings.self, from: data) {
+            self = decoded
+            return
+        }
         guard let stored = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let defaults = try? JSONEncoder().encode(Settings()),
               var merged = try? JSONSerialization.jsonObject(with: defaults) as? [String: Any] else { return nil }
@@ -92,6 +110,11 @@ struct Settings: Codable, Equatable, Sendable {
             var candidate = merged
             candidate[key] = value
             if decode(candidate) != nil { merged = candidate }
+        }
+        // Existing installs that predated `recordLogs` and had uploads enabled keep local
+        // recording enabled so their consent choice isn't silently inverted.
+        if stored["recordLogs"] == nil, stored["uploadLogs"] as? Bool == true {
+            merged["recordLogs"] = true
         }
         guard let settings = decode(merged) else { return nil }
         self = settings
@@ -130,7 +153,8 @@ struct Settings: Codable, Equatable, Sendable {
 
     /// How a held scroll trigger (fist, two fingers) turns the hand into scrolling.
     enum ScrollStyle: String, CaseIterable, Identifiable, Codable, Sendable {
-        /// Hold the hand above or below where the trigger engaged; farther is faster. Letting go stops.
+        /// Hold the hand above or below where the trigger engaged; farther is faster. Letting go
+        /// stops, unless the hold was long enough to cruise (see ScrollPolicy).
         case lever
         /// The page follows the hand's travel, and a flick can coast.
         case travel

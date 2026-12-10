@@ -198,4 +198,65 @@ final class LogUploaderTests: XCTestCase {
         XCTAssertEqual(checks, 2)
     }
 
+    func testBackoffDelaysAutomaticRetriesAndForceBypassesBackoff() throws {
+        _ = try write("gesture-check-2026-10-06-120000.json", "{}")
+        _ = try write("gesture-check-2026-10-06-120500.json", "{}")
+        var now = Date(timeIntervalSince1970: 1000)
+        var attempts = 0
+        var shouldFail = true
+        let uploader = LogUploader(config: .init(url: URL(string: "https://logs.example")!, token: "t"),
+                                   directory: dir, defaults: defaults,
+                                   retryPolicy: .init(backoffBase: 30, now: { now })) { _, _ in
+            attempts += 1
+            return shouldFail ? .failed("HTTP 503 offline") : .accepted
+        }
+        // First sweep hits connectivity failure and stops after the first file.
+        uploader.sweep()
+        uploader.queue.sync {}
+        XCTAssertEqual(attempts, 1)
+
+        // Within the 30s backoff window, automatic sweep does nothing.
+        now = now.addingTimeInterval(10)
+        uploader.sweep()
+        uploader.queue.sync {}
+        XCTAssertEqual(attempts, 1)
+
+        // Manual Upload Now (force: true) bypasses backoff and uploads both files.
+        shouldFail = false
+        uploader.sweep(force: true)
+        uploader.queue.sync {}
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(defaults.stringArray(forKey: LogUploader.sentKey)?.count, 2)
+    }
+
+    func testRateLimitStopsSweepAndAutoRetriesAfterBackoff() throws {
+        _ = try write("gesture-check-2026-10-06-120000.json", "{}")
+        _ = try write("gesture-check-2026-10-06-120500.json", "{}")
+        let lock = NSLock()
+        var attempts = 0
+        var return429 = true
+        let uploadedBoth = expectation(description: "scheduled retry uploads both files")
+        let uploader = LogUploader(config: .init(url: URL(string: "https://logs.example")!, token: "t"),
+                                   directory: dir, defaults: defaults,
+                                   retryPolicy: .init(backoffBase: 0.08)) { _, _ in
+            lock.lock()
+            attempts += 1
+            let shouldLimit = return429
+            if shouldLimit { return429 = false }
+            let count = attempts
+            lock.unlock()
+            if shouldLimit { return .failed("HTTP 429 too many uploads") }
+            if count == 3 { uploadedBoth.fulfill() }
+            return .accepted
+        }
+        uploader.sweep()
+        uploader.queue.sync {}
+        lock.lock()
+        XCTAssertEqual(attempts, 1, "HTTP 429 must stop the rest of the current sweep")
+        lock.unlock()
+        wait(for: [uploadedBoth], timeout: 2)
+        uploader.queue.sync {}
+        XCTAssertEqual(defaults.stringArray(forKey: LogUploader.sentKey)?.count, 2)
+    }
+
 }

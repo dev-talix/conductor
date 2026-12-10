@@ -49,10 +49,10 @@ struct TrackingSettingsView: View {
                 Picker("Scroll by", selection: $preferences.settings.scrollStyle) {
                     ForEach(Preferences.ScrollStyle.allCases) { Text($0.title).tag($0) }
                 }
-                Caption("Hold your hand off centre: make a fist (or raise two fingers), then hold your hand above where it was to scroll down the page, or below to scroll up. Farther is faster, and letting go stops. Nothing moves when you bring your hand back. Move your hand: the page follows your hand instead, like a trackpad, and a flick can coast.")
+                Caption("Hold your hand off centre: make a fist (or raise two fingers), then hold your hand above where it was to scroll down the page, or below to scroll up. Farther is faster, and letting go stops (after a long hold, see below). Nothing moves when you bring your hand back. Move your hand: the page follows your hand instead, like a trackpad.")
                 SettingSlider(title: "Scroll speed", value: $preferences.settings.scrollGain, range: 0.2...3.0, format: "%.1fx")
-                Toggle("Keep scrolling after a flick", isOn: $preferences.settings.momentumScroll)
-                    .disabled(preferences.settings.scrollStyle != .travel)
+                Toggle("Keep scrolling after you let go", isOn: $preferences.settings.momentumScroll)
+                Caption("Hold your hand off centre: after 5 seconds scrolling one way the ring turns green, and opening your hand then keeps the page moving at that speed so you can rest it. Make a fist or click to stop, or raise your hand again once it has been out of view for a couple of seconds. Bring your hand back to where it started before letting go and the page stops. Move your hand: a flick coasts and slows to a stop.")
             }
             Section("Zoom") {
                 Picker("Send zoom as", selection: $preferences.settings.zoomWithKeys) {
@@ -95,7 +95,7 @@ struct DisplaySettingsView: View {
                         Button("Calibrate Look…", action: calibrateLook)
                     }
                 }
-                Caption("Calibrating walks a dot around the corners of each screen and measures where your head points. Run it once from each place you usually sit: further back your head moves less and your eyes do more, so one pass can't cover both. Do it again if you move the camera or the screens. Forget drops every pass. Switch display, on thumb + ring pinch by default, moves the box to the other screen by hand.")
+                Caption("Calibrating walks a dot around the corners of each screen and measures where your head points. Run it once from each place you usually sit: further back your head moves less and your eyes do more, so one pass can't cover both. Do it again if you move the camera or the screens. Forget drops every pass. Switch display (the pointing sign by default) moves the box to another screen by hand.")
             }
             Section("Camera position") {
                 CameraPlacementView(preferences: preferences)

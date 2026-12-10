@@ -127,4 +127,45 @@ final class SettingsTests: XCTestCase {
         XCTAssertFalse(config.scrollLever)
         XCTAssertEqual(GestureRecognizer.Config().requireReadyPose, Settings().requireReadyPose, "one set of defaults")
     }
+
+    func testAStoredBoxTheHandCannotCoverFallsBackToAutomatic() {
+        var settings = Settings()
+        settings.calibratedBox = CGRect(x: 0, y: 0, width: 1, height: 1)
+        XCTAssertNil(settings.normalized().calibratedBox)
+        let reach = CGRect(x: 0.3, y: 0.25, width: 0.4, height: 0.35)
+        settings.calibratedBox = reach
+        XCTAssertEqual(settings.normalized().calibratedBox, reach)
+    }
+
+    func testTheRetiredClickDeadZoneMovesToTheDefaultAndAChosenOneStays() {
+        var settings = Settings()
+        settings.pinchDeadZone = Settings.retiredPinchDeadZone
+        XCTAssertEqual(settings.normalized().pinchDeadZone, Settings().pinchDeadZone)
+        settings.pinchDeadZone = 0.02
+        XCTAssertEqual(settings.normalized().pinchDeadZone, 0.02)
+    }
+
+    func testDiagnosticsDefaultOffAndExistingUploadConsentPreservesRecording() throws {
+        let fresh = Settings()
+        XCTAssertFalse(fresh.recordLogs)
+        XCTAssertFalse(fresh.uploadLogs)
+        XCTAssertFalse(fresh.startTrackingOnLaunch)
+        XCTAssertEqual(fresh.toggleHotKey, HotKey.defaultShortcut)
+
+        // Existing install blob predating `recordLogs` with `uploadLogs: true` keeps recording on.
+        var legacyBlob = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(Settings())) as? [String: Any])
+        legacyBlob["recordLogs"] = nil
+        legacyBlob["uploadLogs"] = true
+        let decoded = try XCTUnwrap(Settings(stored: JSONSerialization.data(withJSONObject: legacyBlob)))
+        XCTAssertTrue(decoded.uploadLogs)
+        XCTAssertTrue(decoded.recordLogs)
+
+        // Fast-path full decode preserves custom hotkey and startup preference.
+        var custom = Settings()
+        custom.startTrackingOnLaunch = true
+        custom.recordLogs = true
+        custom.toggleHotKey = Shortcut(keyCode: 0, modifiers: CGEventFlags.maskCommand.rawValue)
+        let roundTripped = try XCTUnwrap(Settings(stored: JSONEncoder().encode(custom)))
+        XCTAssertEqual(roundTripped, custom)
+    }
 }

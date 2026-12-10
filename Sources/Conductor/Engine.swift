@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Vision
 
 /// Runs the camera -> tracker -> pipeline -> input loop. One instance for the app's life.
 ///
@@ -7,7 +8,8 @@ import AppKit
 /// Vision, the clock, the stall watchdog, calibration, the gesture log, posting input, and
 /// publishing to TrackingState. Marked `@unchecked Sendable` because the mutable state is only
 /// ever touched on `camera.queue`, apart from main-actor lifecycle state and the locked input,
-/// sampling and preview owners. Main-actor settings are handed over by `refreshFromMainActor`.
+/// sampling, visual-visibility and preview owners. Main-actor settings are handed over by
+/// `refreshFromMainActor`.
 final class Engine: @unchecked Sendable {
     let camera = CameraCapture()
     let state: TrackingState
@@ -20,8 +22,14 @@ final class Engine: @unchecked Sendable {
     private let input: InputScheduler
     private let snapshots = LatestSnapshot<TrackingSnapshot>()
     private let samplingOwner = SamplingOwnership()
+    private let visibilityLock = NSLock()
+    private var previewVisible = false
+    private var handMapVisible = false
     @MainActor private var snapshotTimer: Timer?
     @MainActor private var startAttempt: UUID?
+    @MainActor private var lastKnownTrusted: Bool?
+    @MainActor private var systemSuspend = SystemSuspendState()
+    @MainActor private var pendingWakeTask: Task<Void, Never>?
     private var calibrationToken: UUID?
     private var droppedFrames = 0
     private var droppedReasons: [String: Int] = [:]
@@ -42,6 +50,8 @@ final class Engine: @unchecked Sendable {
     private static let logRotateAfter: TimeInterval = 3600
     /// The face is detected on every Nth frame for the log alone; look mode runs it more often.
     private static let faceLogStride = 6
+    /// Diagnostic timing summary interval in frames (~10 seconds at 30 fps).
+    private static let timingLogStride = 300
     private var quality = TrackingQuality()
     private var frameCount = 0
     private var lastHandTime: CFTimeInterval = 0
@@ -67,7 +77,9 @@ final class Engine: @unchecked Sendable {
     convenience init(state: TrackingState, preferences: Preferences) {
         self.init(state: state, preferences: preferences, input: InputScheduler(),
                   pipeline: FramePipeline(preferences.settings),
-                  logUploader: LogUploader.Config(info: Bundle.main.infoDictionary ?? [:]).map { LogUploader(config: $0) })
+                  logUploader: LogUploader.Config(info: Bundle.main.infoDictionary ?? [:]).map {
+                      LogUploader(config: $0, retryPolicy: .init(backoffBase: 30))
+                  })
         GestureLog.recoverInterruptedLogs()
     }
 
@@ -89,20 +101,88 @@ final class Engine: @unchecked Sendable {
             droppedFrames += 1
             droppedReasons[reason ?? "unknown", default: 0] += 1
         }
+        camera.onError = { [weak self] message in
+            guard let self else { return }
+            if let message {
+                self.post(self.pipeline.releaseHeld())
+                self.gestureLog?.note("camera: \(message)")
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.state.isRunning else { return }
+                if let message {
+                    self.state.error = message
+                } else if Permissions.accessibilityGranted(prompt: false) {
+                    self.state.error = nil
+                }
+            }
+        }
+        camera.onDeviceChanged = { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshFromMainActor()
+            }
+        }
+        state.activeGestureMap = Preferences.effectiveMap(
+            base: prefs.gestureMap, profiles: prefs.appProfiles, frontmost: frontmostBundleID)
+    }
+
+    /// Tracks whether Preview or Hand Map is visible on screen so closed windows do not pay for
+    /// 30 Hz hand/face snapshot copying and SwiftUI diffing.
+    func setVisualSurfaces(preview: Bool? = nil, handMap: Bool? = nil) {
+        visibilityLock.lock()
+        if let preview { previewVisible = preview }
+        if let handMap { handMapVisible = handMap }
+        visibilityLock.unlock()
+    }
+
+    private var needsVisualPoses: Bool {
+        visibilityLock.lock(); defer { visibilityLock.unlock() }
+        return previewVisible || handMapVisible
     }
 
     /// Sends every finished log and report the server hasn't got yet; see LogUploader. Nothing
     /// happens in a build without a server, or with uploads turned off in Settings > Data.
     @MainActor
-    func uploadLogs() {
+    func uploadLogs(force: Bool = false) {
         guard let logUploader, preferences.settings.uploadLogs else { return }
-        logUploader.sweep()
+        logUploader.sweep(force: force)
+    }
+
+    // MARK: System sleep & lock
+
+    @MainActor
+    func suspendForSystemEvent(reason: String) {
+        pendingWakeTask?.cancel()
+        pendingWakeTask = nil
+        let shouldStop = systemSuspend.suspend(reason: reason, wasRunning: state.isRunning,
+                                               startInFlight: startAttempt != nil)
+        startAttempt = nil
+        guard shouldStop else { return }
+        stop(userInitiated: false)
+    }
+
+    @MainActor
+    func resumeFromSystemEvent(reason: String) {
+        guard systemSuspend.resume(reason: reason) else { return }
+        pendingWakeTask?.cancel()
+        pendingWakeTask = Task { @MainActor [weak self] in
+            // Give AVFoundation and WindowServer a brief beat after wake before reopening capture.
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, !self.state.isRunning, !self.systemSuspend.isSuspended,
+                  self.systemSuspend.shouldResume else { return }
+            await self.start(userInitiated: false)
+            if self.state.isRunning {
+                self.systemSuspend.markResumed()
+            }
+        }
     }
 
     // MARK: Gesture log
 
-    /// Camera queue. Every tracking session is logged (see GestureLog), opening with the setup line.
+    private var loggingEnabled: Bool { prefs.recordLogs || prefs.uploadLogs }
+
+    /// Camera queue. Opens a log when diagnostic recording or uploads are enabled.
     private func openLog() {
+        guard loggingEnabled, gestureLog == nil else { return }
         do {
             let log = try GestureLog()
             if let latestSetup {
@@ -152,13 +232,26 @@ final class Engine: @unchecked Sendable {
     }
 
     @MainActor
-    func start() async {
+    func start(userInitiated: Bool = true) async {
+        if userInitiated {
+            pendingWakeTask?.cancel()
+            pendingWakeTask = nil
+            systemSuspend.userChangedTracking()
+        }
         guard !state.isRunning, startAttempt == nil else { return }
+        if systemSuspend.isSuspended {
+            systemSuspend.deferStartUntilResume()
+            return
+        }
         let attempt = UUID()
         startAttempt = attempt
         defer { if startAttempt == attempt { startAttempt = nil } }
         let allowed = await CameraCapture.requestAccess()
         guard startAttempt == attempt, !Task.isCancelled else { return }
+        if systemSuspend.isSuspended {
+            systemSuspend.deferStartUntilResume()
+            return
+        }
         guard allowed else {
             state.error = "Camera access denied. Enable it in System Settings > Privacy & Security > Camera."
             return
@@ -169,19 +262,25 @@ final class Engine: @unchecked Sendable {
             state.error = "Camera setup failed: \(error)"
             return
         }
-        refreshFromMainActor(promptForAccessibility: true)
-        // Ask again here rather than read the pipeline's flag: that's set on the camera queue and
-        // isn't updated yet, which flashed a false "not granted" for the first two seconds.
-        state.error = Permissions.accessibilityGranted(prompt: false) ? nil
+        refreshFromMainActor(promptForAccessibility: userInitiated)
+        let trusted = Permissions.accessibilityGranted(prompt: false)
+        lastKnownTrusted = trusted
+        state.error = trusted ? nil
             : "Accessibility not granted. Cursor won't move until you allow Conductor in System Settings."
         beginProcessing()
         camera.queue.async { [self] in openLog() }
         camera.start()
         state.isRunning = true
-        // The grant can be flipped in System Settings while we run, and AXIsProcessTrusted picks it
-        // up live. Poll so the user doesn't have to pause and restart to make the cursor move.
+        schedulePermissionTimer(trusted: trusted)
+    }
+
+    @MainActor
+    private func schedulePermissionTimer(trusted: Bool) {
         permissionTimer?.invalidate()
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        // Poll briskly while untrusted so granting Accessibility takes effect right away;
+        // once granted, back off to 15s to avoid unnecessary TCC IPC and timer wakeups.
+        let interval: TimeInterval = trusted ? 15 : 2
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             DispatchQueue.main.async { self?.recheckAccessibility() }
         }
     }
@@ -215,13 +314,21 @@ final class Engine: @unchecked Sendable {
     @MainActor
     private func recheckAccessibility() {
         let trusted = Permissions.accessibilityGranted(prompt: false)
+        guard trusted != lastKnownTrusted else { return }
+        lastKnownTrusted = trusted
         camera.queue.async { [self] in post(pipeline.setInputAllowed(trusted)) }
         state.error = trusted ? nil
             : "Accessibility not granted. Cursor won't move until you allow Conductor in System Settings."
+        schedulePermissionTimer(trusted: trusted)
     }
 
     @MainActor
-    func stop() {
+    func stop(userInitiated: Bool = true) {
+        if userInitiated {
+            pendingWakeTask?.cancel()
+            pendingWakeTask = nil
+            systemSuspend.userChangedTracking()
+        }
         endProcessing()
         camera.stop()
         camera.queue.async { [self] in closeLog() }
@@ -230,6 +337,7 @@ final class Engine: @unchecked Sendable {
     @MainActor
     func endProcessing() {
         startAttempt = nil
+        lastKnownTrusted = nil
         snapshots.stop()
         snapshotTimer?.invalidate()
         snapshotTimer = nil
@@ -245,24 +353,43 @@ final class Engine: @unchecked Sendable {
         if case .running = state.calibration { state.calibration = .none }
         state.isRunning = false
         state.hands = []
+        state.face = nil
         state.gestureLabel = "Paused"
     }
 
-    /// Quitting: let go of every button and key before the process exits. Synchronous on purpose;
-    /// an async release would be queued behind the session teardown and never run.
+    /// Quitting: let go of every button and key before the process exits. Uses one shared deadline
+    /// across the camera-queue handoff and every writer drain so a blocked queue or file lock can
+    /// never hang app termination past `logDrainTimeout`.
     @MainActor
-    func shutdown() {
+    func shutdown(logDrainTimeout: TimeInterval = 2.0) {
+        pendingWakeTask?.cancel()
+        pendingWakeTask = nil
         snapshots.stop()
         snapshotTimer?.invalidate()
         input.stop()
         samplingOwner.cancel()
-        camera.queue.sync {
+        let deadline = Date(timeIntervalSinceNow: max(0, logDrainTimeout))
+        let collected = DispatchSemaphore(value: 0)
+        let box = NSLock()
+        var logsToDrain: [GestureLog] = []
+        camera.queue.async { [self] in
             let logs = finalizingLogs + (gestureLog.map { [$0] } ?? [])
             gestureLog = nil
             finalizingLogs = []
             loggedSetup = nil
+            box.lock()
+            logsToDrain = logs
+            box.unlock()
+            collected.signal()
+        }
+        let handoffWait = max(0, deadline.timeIntervalSinceNow)
+        if collected.wait(timeout: .now() + handoffWait) == .success {
+            box.lock()
+            let logs = logsToDrain
+            box.unlock()
             for log in logs {
-                log.finishAndWait()
+                let remaining = max(0, deadline.timeIntervalSinceNow)
+                log.finishAndWait(timeout: remaining)
                 Self.reportLogFailure(log)
             }
         }
@@ -303,8 +430,29 @@ final class Engine: @unchecked Sendable {
         onCalibrated = nil
     }
 
+    /// Fast path for app switches (`⌘Tab`). Skips camera discovery, display queries, and TCC IPC
+    /// completely; when no per-app profiles exist, returns immediately.
+    @MainActor
+    func updateFrontmostApp(_ bundleID: String?) {
+        frontmostBundleID = bundleID
+        let snapshot = preferences.settings
+        guard !snapshot.appProfiles.isEmpty else {
+            if state.activeProfileName != nil { state.activeProfileName = nil }
+            if state.activeGestureMap != snapshot.gestureMap { state.activeGestureMap = snapshot.gestureMap }
+            return
+        }
+        let map = Preferences.effectiveMap(base: snapshot.gestureMap, profiles: snapshot.appProfiles, frontmost: bundleID)
+        let profileName = bundleID.flatMap { snapshot.appProfiles[$0]?.name }
+        if state.activeGestureMap != map { state.activeGestureMap = map }
+        if state.activeProfileName != profileName { state.activeProfileName = profileName }
+        camera.queue.async { [self] in
+            let commands = pipeline.replaceMap(map)
+            if !commands.isEmpty { post(commands) }
+        }
+    }
+
     /// Snapshots main-actor-owned values for the camera queue. Called on start and whenever
-    /// preferences change.
+    /// preferences or displays change.
     @MainActor
     func refreshFromMainActor(promptForAccessibility: Bool = false) {
         let started = CACurrentMediaTime()
@@ -312,6 +460,9 @@ final class Engine: @unchecked Sendable {
         logUploader?.setEnabled(snapshot.uploadLogs)
         let map = Preferences.effectiveMap(base: snapshot.gestureMap, profiles: snapshot.appProfiles,
                                            frontmost: frontmostBundleID)
+        let profileName = frontmostBundleID.flatMap { snapshot.appProfiles[$0]?.name }
+        if state.activeGestureMap != map { state.activeGestureMap = map }
+        if state.activeProfileName != profileName { state.activeProfileName = profileName }
         let layout = DisplayLayout.current()
         let bounds = layout.map(\.bounds)
         // Device discovery can take a while, so it happens here and not on the queue frames use.
@@ -319,13 +470,16 @@ final class Engine: @unchecked Sendable {
         let resolved = CameraPlacement.resolve(snapshot.cameraPlacement, displays: layout,
                                                builtInCamera: device?.deviceType == .builtInWideAngleCamera)
         // No-op unless the camera is running and the choice actually changed (checked on its queue).
-        camera.switchDevice(to: device)
+        camera.switchDevice(to: device, preferredID: snapshot.cameraDeviceID)
         let trusted = Permissions.accessibilityGranted(prompt: promptForAccessibility)
+        lastKnownTrusted = trusted
         let setup = GestureLog.Setup(install: logUploader?.installID ?? LogUploader.installID(in: .standard),
                                      displays: layout, camera: device, placement: resolved,
                                      accessibility: trusted, settings: snapshot)
         let mainMs = (CACurrentMediaTime() - started) * 1000
+        let running = state.isRunning
         camera.queue.async { [self] in
+            let wasLogging = loggingEnabled
             prefs = snapshot
             displayLayout = layout
             post(pipeline.apply(snapshot, map: map, displays: bounds,
@@ -335,6 +489,13 @@ final class Engine: @unchecked Sendable {
             publishBox()
             publishTargetDisplay()
             latestSetup = setup
+            if running {
+                if loggingEnabled, !wasLogging {
+                    openLog()
+                } else if !loggingEnabled, wasLogging {
+                    closeLog()
+                }
+            }
             if let gestureLog, loggedSetup != setup {
                 gestureLog.setup(setup)
                 loggedSetup = setup
@@ -438,14 +599,15 @@ final class Engine: @unchecked Sendable {
 
     /// One sampling frame. Returns true while sampling, so the caller skips gesture handling.
     /// Logged like any other frame, so a calibration that goes wrong can be read back.
-    private func samplingStep(_ buffer: CMSampleBuffer, hands: [HandPose], primary: HandPose?, fps: Double,
-                              now: CFTimeInterval, sinceLastMs: Double?, detectMs: Double, uiToken: UUID, inputToken: UInt64) -> Bool {
+    private func samplingStep(_ buffer: CMSampleBuffer, handler: VNImageRequestHandler, hands: [HandPose],
+                              primary: HandPose?, fps: Double, now: CFTimeInterval, sinceLastMs: Double?,
+                              detectMs: Double, uiToken: UUID, inputToken: UInt64) -> Bool {
         guard let sampling, samplingOwner.contains(sampling.token) else { return false }
         var face: FacePose?
         var faceMs: Double?
         if sampling.wantsFace {
             let faceStart = CACurrentMediaTime()
-            face = faceTracker.detect(in: buffer, includeEyeDetails: false)
+            face = faceTracker.detect(using: handler, sampleBuffer: buffer, includeEyeDetails: false)
             faceMs = (CACurrentMediaTime() - faceStart) * 1000
         }
         gestureLog?.write(time: Date(), fps: fps, hands: hands, primary: primary, face: face,
@@ -453,8 +615,9 @@ final class Engine: @unchecked Sendable {
                           cursor: nil, sinceLastMs: sinceLastMs, detectMs: detectMs, faceMs: faceMs,
                           processMs: (CACurrentMediaTime() - now) * 1000)
         guard input.isCurrent(inputToken), samplingOwner.contains(sampling.token) else { return true }
-        snapshots.offer(TrackingSnapshot(hands: hands, face: face, fps: fps, label: sampling.label,
-                                        warning: nil, box: pipeline.box, targetName: targetDisplayName), token: uiToken)
+        snapshots.offer(TrackingSnapshot(hands: needsVisualPoses ? hands : [], face: needsVisualPoses ? face : nil,
+                                         fps: fps, label: sampling.label, warning: nil, box: pipeline.box,
+                                         targetName: targetDisplayName), token: uiToken)
         DispatchQueue.main.async {
             guard self.samplingOwner.contains(sampling.token) else { return }
             sampling.handler(hands, face)
@@ -496,7 +659,7 @@ final class Engine: @unchecked Sendable {
         let done = onCalibrated
         onCalibrated = nil
         snapshots.offer(TrackingSnapshot(hands: hands, face: nil, fps: fps,
-            label: result == nil ? "Calibration saw too small an area. Move your whole hand, not just your fingers." : "Calibrated",
+            label: result == nil ? "Calibration didn't get a usable area. Trace the edge of a comfortable reach with your whole hand." : "Calibrated",
             warning: nil, calibration: result == nil ? .failed : .finished,
             box: pipeline.box, targetName: targetDisplayName), token: uiToken)
         DispatchQueue.main.async {
@@ -538,7 +701,10 @@ final class Engine: @unchecked Sendable {
         return displayLayout.first { $0.bounds == pipeline.screen }?.name
     }
 
-    private func post(_ commands: [InputCommand]) { input.submit(commands) }
+    private func post(_ commands: [InputCommand]) {
+        guard !commands.isEmpty else { return }
+        input.submit(commands)
+    }
 
     private func logTiming() {
         if let note = input.timingNote() { gestureLog?.note(note) }
@@ -556,7 +722,8 @@ final class Engine: @unchecked Sendable {
         }
     }
 
-    /// Power saving: after this long with no hand, analyze only every `idleStride`th frame.
+    /// Power saving: after this long with no hand, analyze only every `idleStride`th frame and
+    /// drop hardware capture FPS when supported.
     private static let idleAfter: CFTimeInterval = 60
     private static let idleStride = 6
 
@@ -567,9 +734,13 @@ final class Engine: @unchecked Sendable {
         let sinceLast = lastFrameTime > 0 ? now - lastFrameTime : nil
         lastFrameTime = now
         frameCount += 1
-        if frameCount % 30 == 0 { logTiming() }
-        let idle = prefs.powerSaving && lastHandTime > 0 && now - lastHandTime > Self.idleAfter
-        if idle, frameCount % Self.idleStride != 0 { return }
+        if gestureLog != nil, frameCount % Self.timingLogStride == 0 { logTiming() }
+        // A cruise scrolls from these frames, so it keeps them coming at the full rate.
+        let idle = prefs.powerSaving && lastHandTime > 0 && now - lastHandTime > Self.idleAfter && !pipeline.isCruising
+        let hardwareIdle = camera.setIdleFrameRateOwned(idle)
+        // Skip the 6-frame software stride when hardware is already delivering 5 fps, otherwise
+        // idle detection slows to 5/6 = 0.83 fps.
+        if idle, !hardwareIdle, frameCount % Self.idleStride != 0 { return }
         if let gestureLog, Date().timeIntervalSince(gestureLog.started) > Self.logRotateAfter {
             closeLog()
             openLog()
@@ -579,14 +750,17 @@ final class Engine: @unchecked Sendable {
            let luma = TrackingQuality.meanLuma(of: pixels) {
             quality.addBrightness(luma)
         }
+        // Share one VNImageRequestHandler across hand and face requests on the same frame.
+        let visionHandler = VNImageRequestHandler(cmSampleBuffer: buffer, orientation: .up, options: [:])
         let detectStart = CACurrentMediaTime()
-        let hands = tracker.detect(in: buffer)
+        let hands = tracker.detect(using: visionHandler, at: now)
         let detectMs = (CACurrentMediaTime() - detectStart) * 1000
         guard input.isCurrent(inputToken) else { return }
         if lastHandTime == 0 || !hands.isEmpty { lastHandTime = now }
         let primary = GestureRecognizer.primaryHand(hands, prefer: prefs.mainHand)
         if let primary {
-            let values = primary.confidence.values
+            // A carried wrist (confidence 0) isn't a reading, so it doesn't count against the hand.
+            let values = primary.confidence.values.filter { $0 > 0 }
             if !values.isEmpty { quality.addConfidence(Double(values.reduce(0, +)) / Double(values.count)) }
         } else {
             quality.handLost()
@@ -595,27 +769,31 @@ final class Engine: @unchecked Sendable {
         frameTimes.append(now)
         frameTimes.removeAll { now - $0 > 1 }
         if calibrationStep(hands: hands, now: now, fps: Double(frameTimes.count), uiToken: uiToken) { return }
-        if samplingStep(buffer, hands: hands, primary: primary, fps: Double(frameTimes.count), now: now,
-                        sinceLastMs: sinceLast.map { $0 * 1000 }, detectMs: detectMs, uiToken: uiToken, inputToken: inputToken) { return }
+        if samplingStep(buffer, handler: visionHandler, hands: hands, primary: primary, fps: Double(frameTimes.count),
+                        now: now, sinceLastMs: sinceLast.map { $0 * 1000 }, detectMs: detectMs, uiToken: uiToken,
+                        inputToken: inputToken) { return }
         // Ownership may be claimed while this frame is in detection, before its setup is queued.
         guard !samplingOwner.isOccupied else { return }
         let fps = Double(frameTimes.count)
 
-        // The face feeds the log and, in look mode, the display pick. Look mode detects it on every
-        // other frame (the picker's dwell hides a frame's delay); the log alone every sixth, since
-        // head angles and distance change slowly and the face request costs more than the hands.
-        // Frames in between reuse the last face for the picker and the preview, and log none, so
-        // the log holds only fresh readings.
+        // Dispatch cursor and click commands BEFORE running face detection so head tracking never
+        // adds latency spikes to clicks or pointer motion. Look mode's 250 ms dwell is unaffected
+        // by reading the face from the previous frame.
+        guard let frame = processTrackedFrame(hands: hands, face: lastFace, at: now, generation: inputToken) else { return }
+
+        // Only run Vision's face requests when Look mode needs head pose or diagnostic logging is on.
         let looking = prefs.displayMode == .lookedAt
-        let detectsFace = frameCount % (looking ? 2 : Self.faceLogStride) == 0
+        let wantsFace = looking || gestureLog != nil
+        let detectsFace = wantsFace && frameCount % (looking ? 2 : Self.faceLogStride) == 0
         var freshFace: FacePose?
         var faceMs: Double = 0
         if detectsFace {
+            let includeEyeDetails = gestureLog != nil && frameCount % Self.faceLogStride == 0
             let faceStart = CACurrentMediaTime()
-            freshFace = faceTracker.detect(in: buffer, includeEyeDetails: frameCount % Self.faceLogStride == 0)
+            freshFace = faceTracker.detect(using: visionHandler, sampleBuffer: buffer, includeEyeDetails: includeEyeDetails)
             faceMs = (CACurrentMediaTime() - faceStart) * 1000
             lastFace = freshFace
-            if frameCount % Self.faceLogStride == 0 || freshFace == nil {
+            if includeEyeDetails || freshFace == nil {
                 previewFace = freshFace
             } else if var preview = freshFace {
                 preview.leftEye = previewFace?.leftEye
@@ -623,10 +801,11 @@ final class Engine: @unchecked Sendable {
                 preview.landmarkConfidence = previewFace?.landmarkConfidence
                 previewFace = preview
             }
+        } else if !wantsFace {
+            lastFace = nil
+            previewFace = nil
         }
-        let face = freshFace ?? lastFace
 
-        guard let frame = processTrackedFrame(hands: hands, face: face, at: now, generation: inputToken) else { return }
         if let gestureLog {
             gestureLog.write(time: Date(), fps: fps, hands: hands, primary: primary, face: freshFace,
                              output: frame.recognized, cursor: frame.cursor, sinceLastMs: sinceLast.map { $0 * 1000 },
@@ -634,7 +813,8 @@ final class Engine: @unchecked Sendable {
                              processMs: (CACurrentMediaTime() - now) * 1000, warning: warning, idle: idle)
         }
         let recognized = frame.recognized
-        snapshots.offer(TrackingSnapshot(hands: hands, face: previewFace, fps: fps,
+        let showPoses = needsVisualPoses
+        snapshots.offer(TrackingSnapshot(hands: showPoses ? hands : [], face: showPoses ? previewFace : nil, fps: showPoses ? fps : 0,
             label: idle ? "Idle: checking for your hand a few times a second" : recognized.label,
             warning: warning, idle: idle, mode: recognized.mode, feedback: recognized.feedback,
             trigger: recognized.trigger, box: pipeline.box, targetName: targetDisplayName), token: uiToken)

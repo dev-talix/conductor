@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// What Conductor records while it runs and where it goes. The log itself isn't a switch: it's
-/// how tracking gets tuned against real hands, and it never holds a picture. Sending it is. See
-/// GestureLog and LogUploader for what's written and sent.
+/// What Conductor records when diagnostics are turned on, and where it goes. Both local recording
+/// and uploads are opt-in by default; logs contain numbers only and never a camera picture.
 struct DataSettingsView: View {
     @ObservedObject var preferences: Preferences
     let installID: String
@@ -15,9 +14,29 @@ struct DataSettingsView: View {
 
     var body: some View {
         Form {
-            Section("What Conductor records") {
-                Text("While tracking is on, Conductor keeps a log of what it sees and what it does with it, and can send it to the developer to make tracking better. It is numbers only. No picture ever leaves the camera.")
+            Section("Diagnostics") {
+                Text("Conductor can record a numerical log of hand and head landmarks while tracking runs, to help diagnose issues or improve tracking. Recording is off by default. No camera image or video ever leaves the camera.")
                     .fixedSize(horizontal: false, vertical: true)
+                Toggle("Record diagnostic logs on this Mac", isOn: Binding(
+                    get: { preferences.settings.recordLogs || preferences.settings.uploadLogs },
+                    set: { enabled in
+                        preferences.settings.recordLogs = enabled
+                        if !enabled { preferences.settings.uploadLogs = false }
+                    }
+                ))
+                Toggle("Send logs to the developer", isOn: Binding(
+                    get: { preferences.settings.uploadLogs },
+                    set: { enabled in
+                        preferences.settings.uploadLogs = enabled
+                        if enabled { preferences.settings.recordLogs = true }
+                    }
+                ))
+                .disabled(!uploads)
+                Caption(uploads
+                    ? "Both options are off by default. Turning on uploads also records logs locally, sends finished logs when tracking stops and once an hour while running, and keeps local logs for a week or 1 GB."
+                    : "This build has no upload server. Turn on local recording only when diagnosing tracking issues; logs stay on this Mac for a week or 1 GB.")
+            }
+            Section("What diagnostic logs contain") {
                 VStack(alignment: .leading, spacing: 6) {
                     bullet("The 21 points found on each hand, and how sure Vision is of each one")
                     bullet("The measurements the hand signs are read from: pinch distances, raised fingers, hand size")
@@ -27,7 +46,7 @@ struct DataSettingsView: View {
                 }
                 Caption("Never recorded: camera images or video, anything you type, the apps you use, your name or account, or anything that identifies you or this Mac.")
             }
-            Section("Where it goes") {
+            Section("Files & install ID") {
                 LabeledContent("Install ID") {
                     HStack {
                         Text(installID)
@@ -37,16 +56,11 @@ struct DataSettingsView: View {
                     }
                 }
                 Caption("A random ID made the first time Conductor ran, and the only thing a recording is filed under. Quote it when reporting a problem so the recordings from this Mac can be found.")
-                Toggle("Send logs to the developer", isOn: $preferences.settings.uploadLogs)
-                    .disabled(!uploads)
                 HStack {
                     Button("Show Logs", action: showLogs)
                     Button("Upload Now", action: uploadNow).disabled(!uploads || !preferences.settings.uploadLogs)
                     Spacer()
                 }
-                Caption(uploads
-                    ? "On, logs are sent when tracking stops and once an hour while it runs. Off keeps them on this Mac. Either way they stay here for a week or 1 GB, whichever comes first. A log grows by a few megabytes a minute while a hand is in view."
-                    : "This build has no upload server, so logs stay on this Mac: a week or 1 GB, whichever comes first.")
             }
         }
         .formStyle(.grouped)

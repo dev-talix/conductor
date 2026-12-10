@@ -98,6 +98,27 @@ final class HandPoseTests: XCTestCase {
     }
 }
 
+final class FingersOpenTests: XCTestCase {
+    func testAnOpenHandHasItsFingersOpenWhereverTheThumbIs() {
+        XCTAssertTrue(PoseFixtures.openHand().fingersOpen)
+        XCTAssertTrue(PoseFixtures.pinched().fingersOpen, "only the four fingers are asked about")
+    }
+
+    func testAFistOrACurledFingerIsNotOpen() {
+        XCTAssertFalse(PoseFixtures.fist().fingersOpen)
+        XCTAssertFalse(PoseFixtures.twoFingers().fingersOpen)
+    }
+
+    func testAPartialHandIsNeverOpen() {
+        var missing = PoseFixtures.openHand()
+        missing.joints[.ringTip] = nil
+        XCTAssertFalse(missing.fingersOpen, "a missing joint isn't an unfolded finger")
+        var carried = PoseFixtures.openHand()
+        carried.confidence[.wrist] = 0
+        XCTAssertFalse(carried.fingersOpen, "curl is measured from the wrist, and this one was carried")
+    }
+}
+
 final class OpenHandThumbTests: XCTestCase {
     /// `openHand()` with the thumb tip placed `scales` hand scales from the index knuckle.
     private func hand(thumbOut scales: CGFloat) -> HandPose {
@@ -108,11 +129,12 @@ final class OpenHandThumbTests: XCTestCase {
     }
 
     func testTheThumbThresholdTakesNikhilsFlatHand() {
-        // His flat hand measured a median of 0.43 and a quarter of frames under 0.37; at 0.5 the
-        // ready pose passed one frame in five.
+        // His flat hand measured a median of 0.41 to 0.43 and a quarter of frames under 0.35. At
+        // 0.4 every other frame failed and restarted the hold.
         XCTAssertTrue(hand(thumbOut: 0.43).isOpenHand)
         XCTAssertTrue(hand(thumbOut: 0.41).isOpenHand)
-        XCTAssertFalse(hand(thumbOut: 0.3).isOpenHand, "a thumb tucked against the hand")
+        XCTAssertTrue(hand(thumbOut: 0.33).isOpenHand, "the lower quarter of his flat-hand frames")
+        XCTAssertFalse(hand(thumbOut: 0.2).isOpenHand, "a thumb tucked against the hand")
     }
 }
 

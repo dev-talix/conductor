@@ -204,14 +204,58 @@ final class GestureLog: @unchecked Sendable {
     typealias Diagnostics = GestureLogWriter.Diagnostics
     var diagnostics: Diagnostics { writer.diagnostics }
 
+    /// POSIX Gregorian timestamp string matching ingest's strict ASCII filename pattern regardless
+    /// of the Mac's regional calendar or 12-hour clock setting.
+    static func filenameTimestamp(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        return formatter.string(from: date)
+    }
+
+    /// Raw per-frame capture handed off to the background writer so formatting never blocks the camera queue.
+    struct RawFrame {
+        var time: Double
+        var fps: Double
+        var mode: String
+        var label: String
+        var actions: [GestureRecognizer.Action]
+        var hands: [HandPose]
+        var primary: HandPose?
+        var face: FacePose?
+        var cursor: CGPoint?
+        var sinceLastMs: Double?
+        var detectMs: Double
+        var faceMs: Double?
+        var processMs: Double
+        var warning: String?
+        var idle: Bool
+    }
+
+    private static let jointNames: [HandJoint: String] = [
+        .wrist: "wrist",
+        .thumbCMC: "thumbCMC", .thumbMP: "thumbMP", .thumbIP: "thumbIP", .thumbTip: "thumbTip",
+        .indexMCP: "indexMCP", .indexPIP: "indexPIP", .indexDIP: "indexDIP", .indexTip: "indexTip",
+        .middleMCP: "middleMCP", .middlePIP: "middlePIP", .middleDIP: "middleDIP", .middleTip: "middleTip",
+        .ringMCP: "ringMCP", .ringPIP: "ringPIP", .ringDIP: "ringDIP", .ringTip: "ringTip",
+        .littleMCP: "littleMCP", .littlePIP: "littlePIP", .littleDIP: "littleDIP", .littleTip: "littleTip",
+    ]
+
+    private static func chiralityName(_ chirality: Chirality) -> String {
+        switch chirality {
+        case .left: return "left"
+        case .right: return "right"
+        case .unknown: return "unknown"
+        }
+    }
+
     /// Starts a non-uploadable file. The bounded worker owns its file handle.
     init(directory: URL = GestureLog.directory, date: Date = Date(), bufferCapacity: Int = 256,
          beforeWrite: (() throws -> Void)? = nil) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let created = try GestureLogWriter.withLifecycleLock(directory: directory) {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-            let stamp = formatter.string(from: date)
+            let stamp = Self.filenameTimestamp(for: date)
             var candidate = directory.appending(path: "gestures-\(stamp).jsonl")
             var n = 2
             while FileManager.default.fileExists(atPath: candidate.path)
@@ -236,7 +280,8 @@ final class GestureLog: @unchecked Sendable {
     func finish(completion: @escaping @Sendable () -> Void = {}) { writer.finish(completion: completion) }
 
     /// Shutdown path only. Normal rotation uses finish so the camera queue keeps moving.
-    func finishAndWait() { writer.finishAndWait() }
+    @discardableResult
+    func finishAndWait(timeout: TimeInterval? = nil) -> Bool { writer.finishAndWait(timeout: timeout) }
 
     /// Call once before opening new logs. Locked writers in other app processes are skipped.
     @discardableResult
@@ -273,14 +318,22 @@ final class GestureLog: @unchecked Sendable {
                output: GestureRecognizer.Output, cursor: CGPoint?,
                sinceLastMs: Double?, detectMs: Double, faceMs: Double? = nil, processMs: Double,
                warning: String? = nil, idle: Bool = false) {
-        writer.append(.frame(Frame(
+        writer.append(.rawFrame(RawFrame(
             time: time.timeIntervalSince1970, fps: fps, mode: output.mode.rawValue, label: output.label,
-            actions: output.actions.map { String(describing: $0) },
-            hands: hands.map(Self.hand), primary: primary.map(Self.measures), face: face.map(Self.face),
-            cursor: cursor.map { [Self.round($0.x, places: 1), Self.round($0.y, places: 1)] },
-            sinceLastMs: sinceLastMs.map { Self.round($0, places: 1) },
-            detectMs: Self.round(detectMs, places: 1), faceMs: faceMs.map { Self.round($0, places: 1) },
-            processMs: Self.round(processMs, places: 1), warning: warning, idle: idle ? true : nil)))
+            actions: output.actions, hands: hands, primary: primary, face: face, cursor: cursor,
+            sinceLastMs: sinceLastMs, detectMs: detectMs, faceMs: faceMs, processMs: processMs,
+            warning: warning, idle: idle)))
+    }
+
+    static func format(_ raw: RawFrame) -> Frame {
+        Frame(
+            time: raw.time, fps: raw.fps, mode: raw.mode, label: raw.label,
+            actions: raw.actions.map { String(describing: $0) },
+            hands: raw.hands.map(Self.hand), primary: raw.primary.map(Self.measures), face: raw.face.map(Self.face),
+            cursor: raw.cursor.map { [Self.round($0.x, places: 1), Self.round($0.y, places: 1)] },
+            sinceLastMs: raw.sinceLastMs.map { Self.round($0, places: 1) },
+            detectMs: Self.round(raw.detectMs, places: 1), faceMs: raw.faceMs.map { Self.round($0, places: 1) },
+            processMs: Self.round(raw.processMs, places: 1), warning: raw.warning, idle: raw.idle ? true : nil)
     }
 
     func setup(_ setup: Setup) {
@@ -292,15 +345,23 @@ final class GestureLog: @unchecked Sendable {
     }
 
     private static func hand(_ pose: HandPose) -> Hand {
-        Hand(chirality: String(describing: pose.chirality),
-             joints: Dictionary(uniqueKeysWithValues: pose.joints.map { (String(describing: $0.key), [round($0.value.x), round($0.value.y)]) }),
-             confidence: Dictionary(uniqueKeysWithValues: pose.confidence.map { (String(describing: $0.key), round(CGFloat($0.value), places: 2)) }))
+        var joints: [String: [Double]] = Dictionary(minimumCapacity: pose.joints.count)
+        for (joint, point) in pose.joints {
+            joints[jointNames[joint] ?? String(describing: joint)] = [round(point.x), round(point.y)]
+        }
+        var confidence: [String: Double] = Dictionary(minimumCapacity: pose.confidence.count)
+        for (joint, value) in pose.confidence {
+            confidence[jointNames[joint] ?? String(describing: joint)] = round(CGFloat(value), places: 2)
+        }
+        return Hand(chirality: chiralityName(pose.chirality), joints: joints, confidence: confidence)
     }
 
     private static func measures(_ pose: HandPose) -> Measures {
-        var pinch: [String: Double] = [:]
+        var pinch: [String: Double] = Dictionary(minimumCapacity: 4)
         for tip in [HandJoint.indexTip, .middleTip, .ringTip, .littleTip] {
-            if let d = pose.normalizedDistance(.thumbTip, tip) { pinch[String(describing: tip)] = round(d) }
+            if let d = pose.normalizedDistance(.thumbTip, tip) {
+                pinch[jointNames[tip] ?? String(describing: tip)] = round(d)
+            }
         }
         return Measures(scale: pose.scale.map { round($0) }, palmWidth: pose.palmWidth.map { round($0) }, pinch: pinch,
                         indexLift: pose.indexLift.map { round($0) }, indexLength: pose.visibleLength(of: .indexTip).map { round($0) },

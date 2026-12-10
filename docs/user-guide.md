@@ -12,10 +12,14 @@ On first launch a setup assistant walks through six steps: camera access, Access
 screens and where the camera sits, look calibration, reach and pointer speed, and the gestures.
 It's in the menu bar menu afterwards too.
 
-Show Preview starts the camera and shows the hand landmarks Vision found, plus a dashed green box with
-corner handles: that box is the part of the frame that maps to your whole screen. Drag the box to
-move it, or drag a corner to resize it; the result is saved as your box, the same as a calibration,
-and Settings > Tracking > Use automatic goes back to the automatic layout. Beside the camera, a
+Show Preview starts the camera and shows the hand landmarks Vision found, plus a dashed green box:
+that box is the part of the frame that maps to your whole screen. Turn on Edit box under the
+picture to change it: drag the box to move it, or drag a corner to resize it. The result is saved
+as your box, the same as a calibration, and Settings > Tracking > Use automatic goes back to the
+automatic layout. The box stays locked otherwise, and locks again when the window closes, so a
+stray click-drag on the preview can't change it. It also has to stay clear of the picture's edges, with the most room at the bottom:
+a box that reaches them puts the edges of your screen where your hand leaves the camera's view,
+so a drag or a calibration that would make one isn't saved. Beside the camera, a
 panel lists every bound gesture with its picture and action. The one your hand is making lights
 up, and each pinch has a bar showing how close that fingertip is to the thumb, so you can watch a
 pinch about to fire and see which finger Conductor thinks is closest. Calibrate Reach measures the box
@@ -87,7 +91,16 @@ A fist or two raised fingers (others curled) scrolls. Where your knuckles are wh
 is neutral. Hold your hand above neutral to scroll down the page, below it to scroll up; the farther
 from neutral, the faster. Near neutral nothing moves. Open your hand and the page stops at once, and
 bringing your hand back to where it started scrolls nothing, so there's no return stroke to fight.
-The cursor ring turns purple with an arrow for the direction while you scroll. The cursor holds still
+The cursor ring turns purple with an arrow for the direction while you scroll.
+
+For reading, you don't have to keep the fist held. Scroll one way for five seconds and the ring
+turns green: open your hand now and the page keeps moving at the speed you were holding, so you can
+rest your hand, in view or out of it. That is a cruise. Make a fist to stop it (the page then
+follows the fist again, starting from rest), or click, or raise your hand after it has been out of
+view for a couple of seconds. The ring stays green with its arrow for as long as the page cruises,
+and a cruise ends by itself after ten minutes. To stop without a cruise, bring your hand back to where the scroll started
+before you open it, or lower it out of view still closed. Settings > Tracking > Keep scrolling
+after you let go turns cruising off. The cursor holds still
 in the two-finger pose, and a quick sideways flick in it swipes. Rest the hand briefly before the
 next flick; you can keep the two fingers raised. Vertical movement with a little sideways drift
 still scrolls.
@@ -174,7 +187,9 @@ hold. Fingers that look curled or a palm turned edge-on still cannot start a cro
 - Trackpad mode. Settings > Tracking: the cursor moves by hand travel with acceleration instead of
   sitting where your hand is.
 - Push-to-talk. "Hold a key" holds any key while a gesture is held. Settings > Gestures has a
-  one-click setup that holds Right ⌘ for Flo.
+  one-click setup that holds Right ⌘ for push-to-talk dictation.
+- Launch at login and custom hotkey. Settings > Hands lets Conductor start at login, begin tracking
+  automatically on launch, and customize the global toggle shortcut (⌃⌥⌘H by default).
 
 ## Multiple displays
 
@@ -253,8 +268,14 @@ Side-by-side and stacked layouts both work. A few things keep them predictable:
 
 ## Camera and power
 
-Settings > Camera picks the camera, or leaves it on Automatic. After a minute with no hand in view,
-Conductor checks for one only a few times a second until a hand shows up again. If the picture is
+Settings > Camera picks the camera, or leaves it on Automatic. If the active external camera
+disconnects, Conductor automatically falls back to another connected camera and switches back when
+your preferred camera reconnects. Tracking also pauses during Mac sleep, display sleep, and screen
+lock, resuming automatically on wake if it was active beforehand. After a minute with no hand in
+view, Conductor drops capture frame rate when supported and checks for a hand only a few times a
+second until one appears again, except while a cruise is scrolling the page. A hand resting low in
+the picture loses its wrist off the bottom edge first; Conductor keeps tracking it for up to two
+seconds from where the wrist last sat, so a dip past the edge doesn't end control. If the picture is
 too dark or tracking keeps guessing, the preview and the menu say so.
 
 Capture prefers the camera's supported 420 YUV format, full range first, then video range, with

@@ -2,15 +2,15 @@ import CryptoKit
 import Foundation
 
 /// Sends finished gesture logs and gesture check reports to the upload server (see ingest/),
-/// which files them in the recordings bucket for analysis. Opt in per Mac with Upload Gesture
-/// Logs. The server address and token come from the app bundle (build-app.sh writes them from
+/// which files them in the recordings bucket for analysis. Opt in per Mac in Settings > Data.
+/// The server address and token come from the app bundle (build-app.sh writes them from
 /// CONDUCTOR_UPLOAD_URL and CONDUCTOR_UPLOAD_TOKEN); a build without them has no uploader.
 ///
 /// A sweep looks at the log folder and sends every file it hasn't sent before, except the log
 /// being written. A file counts as sent only once the server accepts it, so a failed or
-/// interrupted upload is tried again on the next sweep. Logs are gzipped on the way (about ten
-/// times smaller); reports go as they are. All of it runs on its own queue, never the camera's,
-/// A lock protects opt-in state and cancellation; the worker owns the sent list in UserDefaults.
+/// interrupted upload is tried again on the next sweep (with exponential backoff in production).
+/// Logs are gzipped on the way (about ten times smaller); reports go as they are. All of it runs
+/// on its own queue, never the camera's.
 final class LogUploader: @unchecked Sendable {
     struct Config: Equatable {
         var url: URL
@@ -56,8 +56,14 @@ final class LogUploader: @unchecked Sendable {
     /// The server (and the Workers platform) won't take a body past this; a recording that
     /// gzips bigger is skipped for good rather than tried again every sweep.
     static let maxBytes = 100 << 20
+    static let maxBackoff: TimeInterval = 3600
     static let sentKey = "uploadedLogs"
     static let installKey = "installID"
+
+    struct RetryPolicy {
+        var backoffBase: TimeInterval = 0
+        var now: () -> Date = Date.init
+    }
 
     let config: Config
     let installID: String
@@ -66,24 +72,31 @@ final class LogUploader: @unchecked Sendable {
     private let version: String?
     private let send: Send?
     private let httpConfiguration: URLSessionConfiguration?
+    private let retryPolicy: RetryPolicy
     private let control = NSLock()
     private var enabled = true
     private var generation: UInt64 = 0
     private var activeHTTP: LogUploadHTTP?
-    private var pendingSweep: (generation: UInt64, active: URL?)?
+    private var pendingSweep: (generation: UInt64, active: URL?, force: Bool)?
     private var sweepScheduled = false
+    /// Owned by `queue`: exponential backoff state for automatic sweeps.
+    private var consecutiveFailures = 0
+    private var nextAllowedSweep: Date = .distantPast
+    private var scheduledRetry: DispatchWorkItem?
     /// Serial; tests block on it to wait for a sweep.
     let queue = DispatchQueue(label: "conductor.log-upload", qos: .utility)
 
     init(config: Config, directory: URL = GestureLog.directory, defaults: UserDefaults = .standard,
          version: String? = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-         httpConfiguration: URLSessionConfiguration? = nil, send: Send? = nil) {
+         httpConfiguration: URLSessionConfiguration? = nil, retryPolicy: RetryPolicy = RetryPolicy(),
+         send: Send? = nil) {
         self.config = config
         self.directory = directory
         self.defaults = defaults
         self.version = version
         self.send = send
         self.httpConfiguration = httpConfiguration
+        self.retryPolicy = retryPolicy
         installID = Self.installID(in: defaults)
     }
 
@@ -104,6 +117,8 @@ final class LogUploader: @unchecked Sendable {
             self.enabled = enabled
             generation &+= 1
             pendingSweep = nil
+            scheduledRetry?.cancel()
+            scheduledRetry = nil
         }
         let active = enabled ? nil : activeHTTP
         control.unlock()
@@ -111,10 +126,12 @@ final class LogUploader: @unchecked Sendable {
     }
 
     /// Coalesces requested sweeps so repeated requests cannot build an unbounded backlog.
-    func sweep(excluding active: URL? = nil) {
+    /// Pass `force: true` for user-triggered "Upload Now" to bypass exponential backoff.
+    func sweep(excluding active: URL? = nil, force: Bool = false) {
         control.lock()
         guard enabled else { control.unlock(); return }
-        pendingSweep = (generation, active)
+        let forced = force || (pendingSweep?.force ?? false)
+        pendingSweep = (generation, active, forced)
         if !sweepScheduled {
             sweepScheduled = true
             queue.async { [self] in drainSweeps() }
@@ -138,11 +155,23 @@ final class LogUploader: @unchecked Sendable {
             pendingSweep = nil
             control.unlock()
             guard authorized(sweep.generation) else { continue }
-            performSweep(excluding: sweep.active, generation: sweep.generation)
+            performSweep(excluding: sweep.active, generation: sweep.generation, force: sweep.force)
         }
     }
 
-    private func performSweep(excluding active: URL?, generation: UInt64) {
+    private func performSweep(excluding active: URL?, generation: UInt64, force: Bool) {
+        if force {
+            control.lock()
+            scheduledRetry?.cancel()
+            scheduledRetry = nil
+            control.unlock()
+        } else if retryPolicy.backoffBase > 0 {
+            let remaining = nextAllowedSweep.timeIntervalSince(retryPolicy.now())
+            if remaining > 0 {
+                scheduleRetry(after: remaining, generation: generation)
+                return
+            }
+        }
         let files = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         let present = Set(files.map(\.lastPathComponent))
@@ -150,12 +179,37 @@ final class LogUploader: @unchecked Sendable {
         var sent = Set(stored).intersection(present)
         func save() { defaults.set(Array(sent).sorted(), forKey: Self.sentKey) }
         if sent.count != stored.count { save() }
+
+        let transport: LogUploadHTTP?
+        if send == nil {
+            let configuration = (httpConfiguration?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 60
+            configuration.timeoutIntervalForResource = 30 * 60
+            let http = LogUploadHTTP(configuration: configuration, reuseSession: true)
+            control.lock()
+            guard enabled && self.generation == generation else { control.unlock(); return }
+            activeHTTP = http
+            control.unlock()
+            transport = http
+        } else {
+            transport = nil
+        }
+        defer {
+            if let transport {
+                control.lock()
+                if activeHTTP === transport { activeHTTP = nil }
+                control.unlock()
+                transport.finish()
+            }
+        }
+
+        var hadFailure = false
         for file in files {
             guard authorized(generation) else { return }
             let name = file.lastPathComponent
             guard file.standardizedFileURL != active?.standardizedFileURL, !sent.contains(name),
                   let kind = Kind(fileName: name) else { continue }
-            let outcome = upload(file, as: kind, generation: generation)
+            let outcome = upload(file, as: kind, generation: generation, transport: transport)
             // An opt-out while a request was running must not record that request as accepted.
             guard authorized(generation) else { return }
             switch outcome {
@@ -165,15 +219,46 @@ final class LogUploader: @unchecked Sendable {
                 sent.insert(name)
                 save()
                 control.unlock()
+                consecutiveFailures = 0
+                nextAllowedSweep = .distantPast
             case .failed(let reason):
+                hadFailure = true
                 NSLog("Conductor: upload of \(name) failed: \(reason)")
             }
+            if case .failed(let reason) = outcome, retryPolicy.backoffBase > 0, Self.shouldStopSweepAndBackoff(reason) {
+                break
+            }
+        }
+        if hadFailure, retryPolicy.backoffBase > 0 {
+            consecutiveFailures += 1
+            let delay = min(Self.maxBackoff, retryPolicy.backoffBase * pow(2.0, Double(consecutiveFailures - 1)))
+            nextAllowedSweep = retryPolicy.now().addingTimeInterval(delay)
+            scheduleRetry(after: delay, generation: generation)
         }
         guard authorized(generation) else { return }
         GestureLog.prune(directory: directory, excluding: active)
     }
 
-    private func upload(_ file: URL, as kind: Kind, generation: UInt64) -> Outcome {
+    private func scheduleRetry(after delay: TimeInterval, generation: UInt64) {
+        control.lock()
+        guard enabled && self.generation == generation else { control.unlock(); return }
+        scheduledRetry?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.authorized(generation) else { return }
+            self.sweep()
+        }
+        scheduledRetry = item
+        control.unlock()
+        queue.asyncAfter(deadline: .now() + max(0.05, delay), execute: item)
+    }
+
+    private static func shouldStopSweepAndBackoff(_ reason: String) -> Bool {
+        let lower = reason.lowercased()
+        return lower.contains("offline") || lower.contains("timed out") || lower.contains("cannot connect")
+            || lower.contains("network connection") || lower.contains("http 5") || lower.contains("http 429")
+    }
+
+    private func upload(_ file: URL, as kind: Kind, generation: UInt64, transport: LogUploadHTTP?) -> Outcome {
         var body = file
         var name = file.lastPathComponent
         var contentType = "application/json"
@@ -209,19 +294,8 @@ final class LogUploader: @unchecked Sendable {
             guard authorized(generation) else { return .failed("cancelled") }
             return send(request, body)
         }
-        let configuration = httpConfiguration ?? URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 30 * 60
-        let transport = LogUploadHTTP(configuration: configuration)
-        control.lock()
-        guard enabled && self.generation == generation else { control.unlock(); return .failed("cancelled") }
-        activeHTTP = transport
-        control.unlock()
-        let outcome = transport.send(request, file: body)
-        control.lock()
-        activeHTTP = nil
-        control.unlock()
-        return outcome
+        guard let transport, authorized(generation) else { return .failed("cancelled") }
+        return transport.send(request, file: body)
     }
 
     /// Hex SHA-256 of a file, read in pieces.

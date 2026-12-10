@@ -148,11 +148,28 @@ struct HandPose: Equatable {
         return thumbOut > Self.openHandThumbOut && thumbToIndex > 0.6
     }
 
+    /// All four fingers found and none of them curled, on a hand whose wrist the camera saw this
+    /// frame. Looser than `isOpenHand` (the thumb can be anywhere, the fingers only have to be
+    /// unfolded) but it can't be read off a partial hand, where a missing joint makes a finger
+    /// "not curled". A cruise waits for it, to know a fist opened and didn't just stop reading.
+    var fingersOpen: Bool {
+        let fingers: [(HandJoint, HandJoint)] = [
+            (.indexTip, .indexPIP), (.middleTip, .middlePIP), (.ringTip, .ringPIP), (.littleTip, .littlePIP),
+        ]
+        return (confidence[.wrist] ?? 0) > 0
+            && fingers.allSatisfy { self[$0.0] != nil && self[$0.1] != nil && !isCurled($0.0, $0.1) }
+    }
+
     /// Thumb tip to index knuckle, in hand scales, past which the thumb counts as out for the open
-    /// hand. Nikhil's flat hand measures a median of 0.43 (quarter of frames under 0.37); at 0.5
-    /// the ready pose passed one frame in five and taking control took up to 21 seconds. A pinch
-    /// is still ruled out by the thumb-to-index check.
-    static let openHandThumbOut: CGFloat = 0.4
+    /// hand. Nikhil's flat hand measures a median of 0.41 to 0.43 with a quarter of frames under
+    /// 0.35. At 0.5 the ready pose passed one frame in five and taking control took up to 21
+    /// seconds; at 0.4 it still failed every other frame, each one restarting the hold, and a
+    /// take that should last half a second took 1 to 4. Replaying his sessions at 0.3 cut those
+    /// waits to the time it takes to flatten the hand, and added no takes by a hand doing
+    /// something else. Lower than 0.3 changed nothing more. A pinch is still ruled out by the
+    /// thumb-to-index check, which is also what keeps a flat hand hanging at the side, thumb
+    /// tucked along the fingers, from taking control.
+    static let openHandThumbOut: CGFloat = 0.3
 
     /// Index and middle straight, ring and little curled: the "peace sign" used for swipes.
     var isTwoFingerPose: Bool {

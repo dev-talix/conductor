@@ -245,4 +245,22 @@ final class GestureLogTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: log.inProgressURL.path))
     }
 
+    func testFinishAndWaitTimeoutReturnsFalseWhenWriterIsBlocked() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "GestureLogTests.\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let log = try GestureLog(directory: dir, beforeWrite: {
+            entered.signal()
+            release.wait()
+        })
+        defer {
+            release.signal()
+            log.finishAndWait()
+        }
+        log.note("blocking record")
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(log.finishAndWait(timeout: 0.05), "bounded shutdown wait must not hang on a blocked writer")
+    }
+
 }

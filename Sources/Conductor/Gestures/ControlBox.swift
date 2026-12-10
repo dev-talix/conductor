@@ -8,7 +8,8 @@ import CoreGraphics
 ///
 /// Horizontally the camera's own x position lines up with frame center. Vertically the camera's
 /// display lines up with a comfortable rest height instead, because lining up with the lens would
-/// push the box into the bottom of the frame, where the wrist drops out of view and tracking stops.
+/// push the box into the bottom of the frame, where the wrist drops out of view and tracking ends
+/// once the wrist has been carried as long as it can be (see WristCarry).
 enum ControlBox {
     struct Input {
         /// Box width as a fraction of frame width (user setting).
@@ -29,7 +30,7 @@ enum ControlBox {
     /// Width over height of the 640x480 capture.
     static let frameAspect: CGFloat = 4.0 / 3.0
     /// Margins keep fingertips and wrist in frame. The bottom needs more room because the wrist
-    /// hangs below the pointer, and Vision drops a hand whose wrist it can't see.
+    /// hangs below the pointer, and a hand whose wrist stays out of view is dropped.
     static let topMargin: CGFloat = 0.02
     static let sideMargin: CGFloat = 0.02
     static let bottomMargin: CGFloat = 0.1
@@ -58,6 +59,25 @@ enum ControlBox {
         let left = (0.5 - cameraFractionX * w).clamped(to: range(sideMargin, 1 - w - sideMargin))
         let top = (restY - displayFractionY * h).clamped(to: range(topMargin, 1 - h - bottomMargin))
         return CGRect(x: left, y: top, width: w, height: h)
+    }
+
+    /// A hand-drawn or traced box, in Vision space (origin bottom-left, un-mirrored), moved inside
+    /// the margins so every part of it can be reached with the hand still tracked. Nil when it's
+    /// too big to fit: a box the size of the picture puts the screen's edges at the picture's
+    /// edges, where the hand leaves view before the cursor arrives. One saved that way (a stray
+    /// drag in the preview) cost Nikhil control every time he reached for the bottom of the screen.
+    static func fitted(_ box: CGRect) -> CGRect? {
+        // Vision y grows upward, so the bottom margin is the low end.
+        let area = CGRect(x: sideMargin, y: bottomMargin, width: 1 - 2 * sideMargin,
+                          height: 1 - topMargin - bottomMargin)
+        // A box exactly the size of the area comes back from the preview's layer coordinates a
+        // hair bigger, hence the slack.
+        let slack: CGFloat = 1e-6
+        guard box.width > 0, box.height > 0, box.width <= area.width + slack, box.height <= area.height + slack else { return nil }
+        let width = min(box.width, area.width), height = min(box.height, area.height)
+        return CGRect(x: box.minX.clamped(to: range(area.minX, area.maxX - width)),
+                      y: box.minY.clamped(to: range(area.minY, area.maxY - height)),
+                      width: width, height: height)
     }
 
     /// A clamp range that collapses to its lower bound when the box is too big for both margins.

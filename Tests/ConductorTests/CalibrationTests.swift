@@ -44,4 +44,8 @@ final class CalibrationTests: XCTestCase {
         XCTAssertNil(Calibration.box(from: Array(repeating: CGPoint(x: 0.5, y: 0.5), count: 10)))
         XCTAssertNil(Calibration.box(from: trace(CGRect(x: 0.5, y: 0.5, width: 0.05, height: 0.05))))
     }
+
+    func testATraceOfTheWholePictureIsNotSaved() {
+        XCTAssertNil(Calibration.box(from: trace(CGRect(x: 0, y: 0, width: 1, height: 1))))
+    }
 }

@@ -19,6 +19,29 @@ final class EngineLogLifecycleTests: XCTestCase {
         try assertShutdownDrainsLog(stopFirst: false)
     }
 
+    func testShutdownRespectsDeadlineWhenCameraQueueIsBlocked() throws {
+        let suite = "EngineLogLifecycleTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = Preferences(defaults: defaults)
+        let sink = Sink()
+        let input = InputScheduler(sink: sink, automaticTimers: false)
+        let engine = Engine(state: TrackingState(), preferences: preferences, input: input,
+                            pipeline: FramePipeline(preferences.settings))
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        engine.camera.queue.async {
+            entered.signal()
+            _ = release.wait(timeout: .now() + 2)
+        }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let start = Date()
+        engine.shutdown(logDrainTimeout: 0.05)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 0.3, "shutdown must bound the camera-queue handoff to the shared deadline")
+    }
+
     private func assertShutdownDrainsLog(stopFirst: Bool) throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "EngineLogLifecycleTests.\(UUID())")
         let suite = "EngineLogLifecycleTests.\(UUID())"

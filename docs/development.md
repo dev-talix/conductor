@@ -58,7 +58,7 @@ with `tccutil reset Accessibility com.talix.conductor` and allow it again.
 
 ## Gesture log
 
-Every tracking session queues camera frames for a new file in `~/Library/Logs/Conductor/`
+When diagnostic logging is turned on in Settings > Data (off by default), each tracking session queues camera frames for a new file in `~/Library/Logs/Conductor/`
 (Settings > Data > Show Logs opens the folder), split into a new file each hour. Each line is one JSON object: a
 timestamp, every hand joint Vision found with its confidence, the measurements the recognizer
 decides with (pinch distances, index lift and visible length, finger cross, fist and pointing checks), the mode,
@@ -77,13 +77,7 @@ failure keeps the interrupted file for recovery and reports the error.
 On orderly quit, Conductor releases held input first, then waits for the current writer and any
 writers still draining after tracking stopped or a log rotated.
 
-Conductor also runs Vision's face request and logs your face: its box (the height
-is a distance gauge), head roll, yaw and pitch in degrees (pitch positive looking down), Vision's
-landmark confidence, and for each eye the pupil, where it sits inside the eye opening, how open the
-eye is, and a glare figure (the share of near-white pixels over the eye, which climbs when a screen
-reflects in glasses). For the log alone the face is read on every sixth frame, since head angles and
-distance change slowly and the face request costs more than the hands; in the "Display you're
-looking at" mode head pose is read every other frame, and during look calibration every frame.
+Conductor runs Vision's face request only when Look mode is active, during look calibration, or when diagnostic logging is turned on, and runs it after cursor and click commands are submitted using the same `VNImageRequestHandler` as hand detection so face tracking never delays pointer input. For the log alone the face is read on every sixth frame; in "Display you're looking at" mode head pose is read every other frame, and during look calibration every frame.
 Eye landmarks and glare are computed only on every sixth diagnostic frame during normal tracking.
 Calibration uses head pose alone. Frames between face requests log no face. The preview keeps the
 last diagnostic eye outline while updating head angles and the face box. YUV glare uses bright luma
@@ -136,13 +130,8 @@ at the power-saving rate.
 
 ## Uploading gesture logs
 
-Conductor sends every finished gesture log and gesture check report in `~/Library/Logs/Conductor/`
-to the upload server, so recordings from more than one Mac can be tuned against together. It's on
-by default and Settings > Data > "Send logs to the developer" turns it off; the log itself isn't a
-setting, since it's how tracking gets tuned. Settings > Data says exactly what it holds and what it
-never does (no camera images or video, nothing typed, no app names, nothing that names the person
-or the Mac). Turning it off cancels the active request and discards queued upload sweeps. Turning
-it back on allows subsequent sweeps; Upload Now requests one immediately. Bytes already accepted by the server remain there. A build with
+When opted in under Settings > Data, Conductor sends finished gesture logs and gesture check reports in `~/Library/Logs/Conductor/`
+to the upload server, so recordings from more than one Mac can be tuned against together. Both local recording and uploads are off by default for new installs. Existing installs that already had uploads turned on keep recording enabled. Settings > Data explains what logs hold and what they never record (no camera images or video, nothing typed, no app names, nothing that names the person or the Mac). Turning uploads off cancels the active request and discards queued upload sweeps. Turning it back on allows subsequent sweeps; Upload Now requests an immediate forced sweep bypassing retry backoff. Bytes already accepted by the server remain there. A build with
 no server keeps the logs local, and so does turning it off. What goes is the
 file on disk and nothing more: the log gzipped (about a tenth the size), the report as it is. The
 first time, the app makes itself a random install ID, kept in its preferences, and sends it with
@@ -283,6 +272,13 @@ locked while scroll mode is active. Input timing notes record tick intervals and
 queue delay. Camera drop notes include the capture reason. Periodic writer notes record enqueue,
 encoding and write times, queue backlog, and drop/failure counts. These measurements locate delays
 but do not by themselves establish a speedup.
+
+`HandTracker` passes hands through `WristCarry`, which puts back a wrist that has left the picture
+at its last offset from the index knuckle for up to two seconds, with confidence 0, so logs show
+which wrists were carried. `ControlBox.fitted` is the one rule for a drawn, traced or stored box:
+inside the margins, or refused. `ScrollPolicy` owns the cruise next to the coast: a lever run
+arms it, an opened hand starts it, and the replay test prints `cruise on` and `cruise off` for a
+log. `ScrollPolicyTests` covers arming, the release speed, and each way a cruise ends.
 
 `HandPose` supplies the geometry. Regression tests for the October 6 recordings are in
 `PinchRobustnessTests`, `SwipeTests`, and `ScrollModeTests`: a folded thumb must not start push-to-talk

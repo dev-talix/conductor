@@ -6,6 +6,7 @@ import CoreMedia
 final class HandTracker {
     private let request: VNDetectHumanHandPoseRequest
     private let minimumJointConfidence: Float
+    private var wrists = WristCarry()
 
     init(maximumHands: Int = 2, minimumJointConfidence: Float = 0.3) {
         request = VNDetectHumanHandPoseRequest()
@@ -13,14 +14,21 @@ final class HandTracker {
         self.minimumJointConfidence = minimumJointConfidence
     }
 
-    func detect(in sampleBuffer: CMSampleBuffer) -> [HandPose] {
+    /// `time` is the frame's time on the clock the rest of the frame uses; a wrist that has left
+    /// the picture is carried against it (see WristCarry).
+    func detect(in sampleBuffer: CMSampleBuffer, at time: TimeInterval) -> [HandPose] {
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .up, options: [:])
+        return detect(using: handler, at: time)
+    }
+
+    /// Reuses an existing Vision request handler so hand and face detection share image conversion.
+    func detect(using handler: VNImageRequestHandler, at time: TimeInterval) -> [HandPose] {
         do {
             try handler.perform([request])
         } catch {
             return []
         }
-        return (request.results ?? []).compactMap(convert)
+        return wrists.restore((request.results ?? []).compactMap(convert), at: time)
     }
 
     private func convert(_ observation: VNHumanHandPoseObservation) -> HandPose? {
@@ -32,7 +40,8 @@ final class HandTracker {
             joints[joint] = point.location
             confidence[joint] = point.confidence
         }
-        guard joints[.wrist] != nil else { return nil }
+        // A hand needs its wrist or, failing that, the index knuckle a carried wrist hangs from.
+        guard joints[.wrist] != nil || joints[.indexMCP] != nil else { return nil }
         let chirality: Chirality
         switch observation.chirality {
         case .left: chirality = .left
