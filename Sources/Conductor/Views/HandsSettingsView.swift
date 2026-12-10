@@ -63,6 +63,12 @@ struct HandsSettingsView: View {
             Section("Taking control") {
                 Toggle("Hold an open hand still to take control", isOn: $preferences.settings.requireReadyPose)
                 Caption("Keeps the cursor from following your hand while you type, talk, or reach for a drink. Hold a flat, open hand still for half a second to take control. Drop your hand out of view for a couple of seconds to give it back.")
+                Toggle("Yield to physical mouse or trackpad", isOn: $preferences.settings.yieldToPhysicalInput)
+                Toggle("Also yield while typing on a keyboard", isOn: $preferences.settings.yieldOnTyping)
+                    .disabled(!preferences.settings.yieldToPhysicalInput)
+                SettingSlider(title: "Yield pause", value: $preferences.settings.physicalYieldSeconds, range: 0.5...6.0, format: "%.1f s")
+                    .disabled(!preferences.settings.yieldToPhysicalInput)
+                Caption("Automatically yields hand control for a few seconds whenever you touch your trackpad, mouse, or keyboard so Conductor never fights direct hardware input.")
             }
             Section("Dwell click") {
                 Toggle("Click by holding the cursor still", isOn: $preferences.settings.dwellClick)

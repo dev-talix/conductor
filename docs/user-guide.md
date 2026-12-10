@@ -173,6 +173,9 @@ hold. Fingers that look curled or a palm turned edge-on still cannot start a cro
 
 - Ready pose. On by default, so typing or reaching for a drink doesn't move the cursor. Control is
   handed back when your hand has been out of view for 1.5 seconds. Turn it off in Settings > Hands.
+- Yield to physical input. On by default: touching your physical mouse, trackpad, or keyboard
+  briefly yields hand control (2.5 seconds by default) so Conductor never fights direct input.
+  Adjust or disable it in Settings > Hands.
 - Main hand. Right, left, or whichever comes first.
 - Dwell click. Hold the cursor still to click; useful when pinching is hard. Off by default.
 - Presets. Standard, Steadier (for tremor), and Bigger movements, in Settings > Hands.

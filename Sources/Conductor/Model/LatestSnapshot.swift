@@ -59,6 +59,7 @@ struct TrackingSnapshot {
     var calibration: TrackingState.CalibrationStatus?
     var box: CGRect
     var targetName: String?
+    var targetDisplayUUID: String? = nil
 
     @MainActor
     func publish(to state: TrackingState) {
@@ -74,5 +75,6 @@ struct TrackingSnapshot {
         if let calibration, state.calibration != calibration { state.calibration = calibration }
         if state.controlBox != box { state.controlBox = box }
         if state.targetDisplayName != targetName { state.targetDisplayName = targetName }
+        if state.targetDisplayUUID != targetDisplayUUID { state.targetDisplayUUID = targetDisplayUUID }
     }
 }

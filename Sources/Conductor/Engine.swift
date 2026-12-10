@@ -64,6 +64,7 @@ final class Engine: @unchecked Sendable {
     /// The connected displays, for naming the one the control box targets.
     private var displayLayout: [DisplayInfo] = []
     private var publishedTargetName: String?
+    private var publishedTargetUUID: String?
     /// The last face seen, kept across the frames look mode skips so the preview doesn't flicker.
     private var lastFace: FacePose?
     private var previewFace: FacePose?
@@ -123,6 +124,26 @@ final class Engine: @unchecked Sendable {
         }
         state.activeGestureMap = Preferences.effectiveMap(
             base: prefs.gestureMap, profiles: prefs.appProfiles, frontmost: frontmostBundleID)
+    }
+
+    /// Connects a 120 Hz glide position observer (such as `CursorRing`) to the input scheduler.
+    func setOnCursorMoved(_ handler: ((CGPoint) -> Void)?) {
+        input.setOnCursorMoved(handler)
+    }
+
+    /// Notifies the pipeline that physical mouse/trackpad or keyboard input happened so Conductor
+    /// immediately halts any in-flight glide/drag on the input queue and yields control for the
+    /// configured grace period without waiting behind camera/Vision work.
+    @MainActor
+    func notePhysicalInput(_ kind: PhysicalInputYieldState.Kind, at now: TimeInterval = CACurrentMediaTime()) {
+        guard state.isRunning else { return }
+        let settings = preferences.settings
+        guard settings.yieldToPhysicalInput, kind != .keyboard || settings.yieldOnTyping else { return }
+        input.yieldImmediately(at: now, release: true)
+        camera.queue.async { [self] in
+            let commands = pipeline.notePhysicalInput(kind, at: now)
+            if !commands.isEmpty { post(commands) }
+        }
     }
 
     /// Tracks whether Preview or Hand Map is visible on screen so closed windows do not pay for
@@ -687,18 +708,26 @@ final class Engine: @unchecked Sendable {
     /// in the modes where it can change. Nil elsewhere so the UI shows nothing.
     private func publishTargetDisplay() {
         let name = targetDisplayName
-        guard name != publishedTargetName else { return }
+        let uuid = targetDisplayUUID
+        guard name != publishedTargetName || uuid != publishedTargetUUID else { return }
         publishedTargetName = name
+        publishedTargetUUID = uuid
         let token = snapshots.currentToken
         DispatchQueue.main.async {
             guard token == self.snapshots.currentToken else { return }
             if self.state.targetDisplayName != name { self.state.targetDisplayName = name }
+            if self.state.targetDisplayUUID != uuid { self.state.targetDisplayUUID = uuid }
         }
     }
 
     private var targetDisplayName: String? {
         guard prefs.displayMode == .lookedAt || prefs.displayMode == .followCursor else { return nil }
         return displayLayout.first { $0.bounds == pipeline.screen }?.name
+    }
+
+    private var targetDisplayUUID: String? {
+        guard prefs.displayMode != .all else { return nil }
+        return displayLayout.first { $0.bounds == pipeline.screen }?.uuid
     }
 
     private func post(_ commands: [InputCommand]) {
@@ -817,7 +846,8 @@ final class Engine: @unchecked Sendable {
         snapshots.offer(TrackingSnapshot(hands: showPoses ? hands : [], face: showPoses ? previewFace : nil, fps: showPoses ? fps : 0,
             label: idle ? "Idle: checking for your hand a few times a second" : recognized.label,
             warning: warning, idle: idle, mode: recognized.mode, feedback: recognized.feedback,
-            trigger: recognized.trigger, box: pipeline.box, targetName: targetDisplayName), token: uiToken)
+            trigger: recognized.trigger, box: pipeline.box, targetName: targetDisplayName,
+            targetDisplayUUID: targetDisplayUUID), token: uiToken)
     }
 
     /// Camera queue, after detection. Kept separate from Vision so lifecycle tests exercise the

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import os
 import QuartzCore
 
 /// A small ring that follows the cursor and shows what Conductor is about to do:
@@ -16,6 +17,19 @@ final class CursorRing {
     private let arrow = CAShapeLayer()
     private var arrowDirection: Int?
     private var cancellables: Set<AnyCancellable> = []
+    private var visible = false
+    private let visibilityFlag = OSAllocatedUnfairLock(initialState: false)
+
+    /// Thread-safe visibility check so the 120 Hz glide queue avoids main-thread dispatches when
+    /// the ring is hidden.
+    nonisolated var isShowing: Bool {
+        visibilityFlag.withLock { $0 }
+    }
+
+    private func setShowing(_ showing: Bool) {
+        visible = showing
+        visibilityFlag.withLock { $0 = showing }
+    }
 
     private static let size: CGFloat = 56
     private static let radius: CGFloat = 20
@@ -83,6 +97,7 @@ final class CursorRing {
             return (feedback.pinch, NSColor(calibratedRed: 0.36, green: 0.78, blue: 0.98, alpha: 1))
         }()
         let show = visible && (progress > 0.03 || mode == .drag || scrolling)
+        setShowing(show)
         guard show else {
             if window.isVisible { window.orderOut(nil) }
             return
@@ -95,6 +110,25 @@ final class CursorRing {
         CATransaction.commit()
         moveToCursor()
         if !window.isVisible { window.orderFrontRegardless() }
+    }
+
+    /// Repositions the ring directly from 120 Hz `CursorGlide` CGEvent coordinates (top-left origin)
+    /// while visible, preventing visible ring lag behind a gliding cursor.
+    func followGlide(cgPoint: CGPoint) {
+        guard visible, window.isVisible else { return }
+        guard let origin = Self.appKitOrigin(forCGPoint: cgPoint, size: Self.size,
+                                             primaryHeight: NSScreen.screens.first?.frame.height) else {
+            moveToCursor()
+            return
+        }
+        window.setFrameOrigin(origin)
+    }
+
+    /// Converts a top-left global CGEvent point into the bottom-left AppKit origin for a centered
+    /// square overlay window of `size`.
+    nonisolated static func appKitOrigin(forCGPoint point: CGPoint, size: CGFloat, primaryHeight: CGFloat?) -> NSPoint? {
+        guard let primaryHeight, primaryHeight > 0 else { return nil }
+        return NSPoint(x: point.x - size / 2, y: primaryHeight - point.y - size / 2)
     }
 
     private static let scrollColor = NSColor.systemPurple

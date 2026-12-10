@@ -25,21 +25,51 @@ final class HandMap {
         panel.contentView = NSHostingView(rootView: HandMapView(state: state, preferences: preferences))
 
         state.$isRunning
-            .combineLatest(preferences.$settings.map(\.showHandMap).removeDuplicates())
-            .sink { [weak self] running, enabled in self?.setVisible(running && enabled) }
+            .combineLatest(preferences.$settings.map(\.showHandMap).removeDuplicates(), state.$targetDisplayUUID)
+            .sink { [weak self] running, enabled, targetUUID in
+                self?.setVisible(running && enabled, targetDisplayUUID: targetUUID)
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in
+                guard let self, self.panel.isVisible else { return }
+                self.reposition(targetDisplayUUID: state.targetDisplayUUID)
+            }
             .store(in: &cancellables)
     }
 
-    private func setVisible(_ visible: Bool) {
+    private func setVisible(_ visible: Bool, targetDisplayUUID: String?) {
         guard visible else {
             panel.orderOut(nil)
             return
         }
-        // Bottom-right of the menu bar screen, clear of the Dock.
-        if let screen = NSScreen.screens.first?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: screen.maxX - Self.size.width - Self.margin, y: screen.minY + Self.margin))
-        }
+        reposition(targetDisplayUUID: targetDisplayUUID)
         panel.orderFrontRegardless()
+    }
+
+    private func reposition(targetDisplayUUID: String?) {
+        let candidates = NSScreen.screens.map { screen -> (uuid: String?, visibleFrame: NSRect, frame: NSRect) in
+            let uuid = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { DisplayLayout.uuidString(for: $0.uint32Value) }
+            return (uuid, screen.visibleFrame, screen.frame)
+        }
+        if let frame = Self.preferredVisibleFrame(targetUUID: targetDisplayUUID, screens: candidates,
+                                                  cursor: NSEvent.mouseLocation) {
+            panel.setFrameOrigin(NSPoint(x: frame.maxX - Self.size.width - Self.margin, y: frame.minY + Self.margin))
+        }
+    }
+
+    /// Picks the display matching `targetUUID` (stable across identical monitor names and every
+    /// single-display mode), otherwise the screen containing the cursor, falling back to primary.
+    nonisolated static func preferredVisibleFrame(
+        targetUUID: String?,
+        screens: [(uuid: String?, visibleFrame: NSRect, frame: NSRect)],
+        cursor: NSPoint
+    ) -> NSRect? {
+        if let targetUUID, let match = screens.first(where: { $0.uuid == targetUUID }) {
+            return match.visibleFrame
+        }
+        return screens.first(where: { $0.frame.contains(cursor) })?.visibleFrame ?? screens.first?.visibleFrame
     }
 }
 
