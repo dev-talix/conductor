@@ -18,23 +18,42 @@ enum Chirality {
 /// One detected hand. Points are normalized to the camera frame with Vision's convention:
 /// origin bottom-left, x right, y up. Nothing here is mirrored yet; that happens in ScreenMapper.
 struct HandPose: Equatable {
+    /// Baseline aspect ratio (640x480) against which the default gesture thresholds were tuned.
+    static let baselineAspect: CGFloat = 4.0 / 3.0
+
     var joints: [HandJoint: CGPoint]
     var confidence: [HandJoint: Float]
     var chirality: Chirality
+    /// Frame width / height from the capture buffer. Anatomical distances scale horizontal deltas
+    /// by `frameAspect / baselineAspect`, keeping 4:3 metrics unchanged while removing the extra
+    /// horizontal stretch on 16:9 webcams.
+    var frameAspect: CGFloat = HandPose.baselineAspect
 
     subscript(_ joint: HandJoint) -> CGPoint? { joints[joint] }
+
+    private var aspectRatioScaleX: CGFloat {
+        frameAspect > 0 ? frameAspect / Self.baselineAspect : 1
+    }
+
+    /// Distance between two Vision-space points normalized to the 4:3 baseline geometry so a 16:9
+    /// webcam produces the same anatomical ratios as a 4:3 webcam without shifting 4:3 thresholds.
+    func anatomicalDistance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = (a.x - b.x) * aspectRatioScaleX
+        let dy = a.y - b.y
+        return (dx * dx + dy * dy).squareRoot()
+    }
 
     /// Distance from wrist to the index knuckle. Roughly constant for a given hand no matter
     /// how the fingers move, so it works as a scale reference that cancels out camera distance.
     var scale: CGFloat? {
         guard let wrist = self[.wrist], let mcp = self[.indexMCP] else { return nil }
-        return wrist.distance(to: mcp)
+        return anatomicalDistance(wrist, mcp)
     }
 
     /// Distance between two joints divided by hand scale. Returns nil when either joint is missing.
     func normalizedDistance(_ a: HandJoint, _ b: HandJoint) -> CGFloat? {
         guard let pa = self[a], let pb = self[b], let scale, scale > 0 else { return nil }
-        return pa.distance(to: pb) / scale
+        return anatomicalDistance(pa, pb) / scale
     }
 
     /// The point the cursor follows: the index knuckle. Pinching, raising two fingers, and curling
@@ -45,7 +64,7 @@ struct HandPose: Equatable {
     /// when the fingers point at the camera.
     var palmWidth: CGFloat? {
         guard let index = self[.indexMCP], let little = self[.littleMCP] else { return nil }
-        return index.distance(to: little)
+        return anatomicalDistance(index, little)
     }
 
     /// How long a finger looks to the camera, knuckle to tip along its joints, in palm widths. A
@@ -55,7 +74,21 @@ struct HandPose: Equatable {
         guard let chain = Self.fingerChains[tip], let width = palmWidth, width > 0 else { return nil }
         let points = chain.compactMap { self[$0] }
         guard points.count == chain.count else { return nil }
-        return zip(points, points.dropFirst()).reduce(0) { $0 + $1.0.distance(to: $1.1) } / width
+        return zip(points, points.dropFirst()).reduce(0) { $0 + anatomicalDistance($1.0, $1.1) } / width
+    }
+
+    /// Cosine of the bend angle at the middle joint (PIP) in true isotropic physical coordinates:
+    /// +1 is completely straight, 0 is a 90° bend, -1 is folded fully back onto the proximal bone.
+    /// Invariant to camera aspect ratio and wrist visibility.
+    func fingerFlexionCosine(mcp: HandJoint, pip: HandJoint, tip: HandJoint) -> CGFloat? {
+        guard let a = self[mcp], let b = self[pip], let c = self[tip] else { return nil }
+        let sx = frameAspect > 0 ? frameAspect : Self.baselineAspect
+        let v1x = (b.x - a.x) * sx, v1y = b.y - a.y
+        let v2x = (c.x - b.x) * sx, v2y = c.y - b.y
+        let l1 = (v1x * v1x + v1y * v1y).squareRoot()
+        let l2 = (v2x * v2x + v2y * v2y).squareRoot()
+        guard l1 > 1e-5, l2 > 1e-5 else { return nil }
+        return ((v1x * v2x + v1y * v2y) / (l1 * l2)).clamped(to: -1...1)
     }
 
     /// How far the index fingertip sits above its knuckle in the picture, in palm widths. Bending
@@ -116,11 +149,12 @@ struct HandPose: Equatable {
         guard let index = self[.indexMCP], let little = self[.littleMCP], let width = palmWidth, width > 0,
               let scale, width / scale >= facingWidth,
               !isCurled(.indexTip, .indexPIP), !isCurled(.middleTip, .middlePIP) else { return nil }
-        // Unit vector from the little knuckle toward the index knuckle.
-        let ax = (index.x - little.x) / width, ay = (index.y - little.y) / width
+        // Unit vector from the little knuckle toward the index knuckle (aspect-corrected).
+        let sx = aspectRatioScaleX
+        let ax = ((index.x - little.x) * sx) / width, ay = (index.y - little.y) / width
         func offset(_ a: HandJoint, _ b: HandJoint) -> CGFloat? {
             guard let pa = self[a], let pb = self[b] else { return nil }
-            return ((pb.x - pa.x) * ax + (pb.y - pa.y) * ay) / width
+            return ((pb.x - pa.x) * sx * ax + (pb.y - pa.y) * ay) / width
         }
         let lastJoints = offset(.indexDIP, .middleDIP).map { $0 * 2 }
         if let tips = offset(.indexTip, .middleTip) {
@@ -143,7 +177,7 @@ struct HandPose: Equatable {
         for finger in fingers {
             guard let tip = self[finger.tip], let pip = self[finger.pip] else { return false }
             // A straight finger reaches clearly past its middle knuckle.
-            if tip.distance(to: wrist) < pip.distance(to: wrist) * 1.1 { return false }
+            if anatomicalDistance(tip, wrist) < anatomicalDistance(pip, wrist) * 1.1 { return false }
         }
         guard let thumbOut = normalizedDistance(.thumbTip, .indexMCP),
               let thumbToIndex = normalizedDistance(.thumbTip, .indexTip) else { return false }
@@ -178,11 +212,13 @@ struct HandPose: Equatable {
         guard let wrist = self[.wrist] else { return false }
         func reach(_ tip: HandJoint, _ pip: HandJoint) -> CGFloat? {
             guard let t = self[tip], let p = self[pip] else { return nil }
-            return t.distance(to: wrist) / max(p.distance(to: wrist), 0.0001)
+            return anatomicalDistance(t, wrist) / max(anatomicalDistance(p, wrist), 0.0001)
         }
         guard let index = reach(.indexTip, .indexPIP), let middle = reach(.middleTip, .middlePIP),
-              let ring = reach(.ringTip, .ringPIP), let little = reach(.littleTip, .littlePIP) else { return false }
-        return index > 1.1 && middle > 1.1 && ring < 1.0 && little < 1.0
+              self[.ringTip] != nil, self[.ringPIP] != nil,
+              self[.littleTip] != nil, self[.littlePIP] != nil else { return false }
+        return index > 1.1 && middle > 1.1
+            && isCurled(.ringTip, .ringPIP) && isCurled(.littleTip, .littlePIP)
     }
 
     /// True when index, middle, ring and little fingertips are all closer to the wrist than
@@ -203,7 +239,7 @@ struct HandPose: Equatable {
 
     func isPointingSign(thumbOut minimumThumbOut: CGFloat) -> Bool {
         guard othersCurled, let wrist = self[.wrist], let tip = self[.indexTip], let pip = self[.indexPIP],
-              tip.distance(to: wrist) > pip.distance(to: wrist) * 1.1,
+              anatomicalDistance(tip, wrist) > anatomicalDistance(pip, wrist) * 1.1,
               let thumbOut = normalizedDistance(.thumbTip, .indexMCP) else { return false }
         return thumbOut > minimumThumbOut
     }
@@ -216,12 +252,25 @@ struct HandPose: Equatable {
     /// Index knuckle to tip, in palm widths, Vision axes: x toward the camera's right, y up.
     var indexVector: CGVector? {
         guard let tip = self[.indexTip], let knuckle = self[.indexMCP], let width = palmWidth, width > 0 else { return nil }
-        return CGVector(dx: (tip.x - knuckle.x) / width, dy: (tip.y - knuckle.y) / width)
+        return CGVector(dx: (tip.x - knuckle.x) * aspectRatioScaleX / width, dy: (tip.y - knuckle.y) / width)
     }
 
+    private static let fingerMCP: [HandJoint: HandJoint] = [
+        .indexTip: .indexMCP, .middleTip: .middleMCP, .ringTip: .ringMCP, .littleTip: .littleMCP,
+    ]
+
     private func isCurled(_ tip: HandJoint, _ pip: HandJoint) -> Bool {
-        guard let wrist = self[.wrist], let t = self[tip], let p = self[pip] else { return false }
-        return t.distance(to: wrist) < p.distance(to: wrist)
+        if let wrist = self[.wrist], let t = self[tip], let p = self[pip],
+           anatomicalDistance(t, wrist) < anatomicalDistance(p, wrist) {
+            return true
+        }
+        // Fallback for hands tilted toward the camera (or with a carried wrist): a finger bent
+        // past ~105° at its PIP joint in true isotropic space is curled even if foreshortening
+        // pushes the tip slightly beyond the PIP-wrist radius.
+        if let mcp = Self.fingerMCP[tip], let cosAngle = fingerFlexionCosine(mcp: mcp, pip: pip, tip: tip) {
+            return cosAngle < -0.25
+        }
+        return false
     }
 }
 
