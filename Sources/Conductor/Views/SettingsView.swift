@@ -15,12 +15,14 @@ struct TrackingSettingsView: View {
                 Caption("To where your hand is: slow, careful moves carry the cursor this much of the usual distance, so small targets are easier to hit. Quick moves go the full distance and bring the cursor back in line with your hand. 100% turns this off.")
                 SettingSlider(title: "Trackpad speed", value: $preferences.settings.trackpadSpeed, range: 0.3...3.0, format: "%.1fx")
                     .disabled(preferences.settings.pointerMode != .relative)
-                Caption("Like a trackpad: the cursor moves by how far your hand moves, faster when you move faster. To reposition, drop your hand out of view and bring it back. The control box only applies to the other mode.")
+                Toggle("Hold other hand open as a clutch", isOn: $preferences.settings.relativeClutch)
+                    .disabled(preferences.settings.pointerMode != .relative)
+                Caption("Like a trackpad: the cursor moves by how far your hand moves, faster when you move faster. Hold your other hand open (or bind a clutch gesture) to freeze the cursor while you reposition your hand comfortably.")
             }
             Section("Control box") {
-                SettingSlider(title: "Width", value: $preferences.settings.boxWidth, range: 0.2...1.0, format: "%.0f%%", scale: 100)
+                SettingSlider(title: "Width", value: $preferences.settings.boxWidth, range: 0.15...1.0, format: "%.0f%%", scale: 100)
                 Toggle("Match the shape of your screens", isOn: $preferences.settings.matchScreenShape)
-                SettingSlider(title: "Height", value: $preferences.settings.boxHeight, range: 0.2...1.0, format: "%.0f%%", scale: 100)
+                SettingSlider(title: "Height", value: $preferences.settings.boxHeight, range: 0.15...1.0, format: "%.0f%%", scale: 100)
                     .disabled(preferences.settings.matchScreenShape)
                 SettingSlider(title: "Vertical offset", value: $preferences.settings.boxOffsetY, range: -0.3...0.3, format: "%+.0f%%", scale: 100)
                 Toggle("Mirror camera (hand right = cursor right)", isOn: $preferences.settings.mirrored)

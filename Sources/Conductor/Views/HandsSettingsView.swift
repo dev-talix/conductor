@@ -72,11 +72,29 @@ struct HandsSettingsView: View {
             }
             Section("Dwell click") {
                 Toggle("Click by holding the cursor still", isOn: $preferences.settings.dwellClick)
+                Picker("Dwell action", selection: $preferences.settings.dwellAction) {
+                    ForEach(Settings.DwellAction.allCases) { Text($0.title).tag($0) }
+                }
+                .disabled(!preferences.settings.dwellClick)
+                Toggle("Return to Left click after 2× click, right click, or sticky drag", isOn: $preferences.settings.dwellResetToLeftClick)
+                    .disabled(!preferences.settings.dwellClick)
                 SettingSlider(title: "Hold time", value: $preferences.settings.dwellTime, range: 0.4...2.0, format: "%.1f s")
                     .disabled(!preferences.settings.dwellClick)
                 SettingSlider(title: "Wobble allowed", value: $preferences.settings.dwellRadius, range: 0.005...0.05, format: "%.1f%%", scale: 100)
                     .disabled(!preferences.settings.dwellClick)
-                Caption("For when pinching is hard or tiring. Hold the cursor still to click, then move away before the next click.")
+                Caption("For when pinching is hard or tiring. Hold the cursor still to perform the selected action, then move away before the next one.")
+            }
+            Section("Assistive controls") {
+                Toggle("Target magnetism (snap gently to small buttons)", isOn: $preferences.settings.targetMagnetism)
+                SettingSlider(title: "Snap strength", value: $preferences.settings.magnetStrength, range: 0.1...1.0, format: "%.0f%%", scale: 100)
+                    .disabled(!preferences.settings.targetMagnetism)
+                Caption("Uses macOS Accessibility on a background queue to gently steady slow pointer movement over buttons, links, checkboxes, and window controls without pulling during drags or fast moves.")
+                Toggle("Show floating Action Bar while tracking", isOn: $preferences.settings.showActionBar)
+                Caption("A non-activating floating bar for one-tap or dwell access to double-click, right-click, sticky drag, scroll mode, Dictation, on-screen keyboard, Undo, and pause.")
+                Picker("Hands-free pause corner", selection: $preferences.settings.hotCornerPause) {
+                    ForEach(Settings.HotCorner.allCases) { Text($0.title).tag($0) }
+                }
+                Caption("Push your hand slightly past this corner of your control box for 0.8 seconds to pause or resume hands-free (without overlapping menu bars or window buttons).")
             }
             Section("Feedback") {
                 Toggle("Show a ring around the cursor", isOn: $preferences.settings.showCursorRing)

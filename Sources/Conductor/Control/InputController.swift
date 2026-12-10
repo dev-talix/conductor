@@ -188,6 +188,7 @@ extension InputController {
         case .keyDown(let key): keyDown(key)
         case .keyUp(let key): keyUp(key)
         case .scroll(let dy, let flags): scroll(dy: dy, flags: flags)
+        case .cancelGlide: break
         case .releaseAll: releaseAll()
         }
     }

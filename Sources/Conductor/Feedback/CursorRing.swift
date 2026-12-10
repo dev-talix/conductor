@@ -3,19 +3,34 @@ import Combine
 import os
 import QuartzCore
 
-/// A small ring that follows the cursor and shows what Conductor is about to do:
-/// cyan fills as a pinch closes, orange as a dwell click counts down, green while the ready pose
-/// is held, indigo as the pointing sign's hold counts down. It flashes when a click lands. While
-/// scrolling it stays up in purple, with an arrow for the way the page is going. The window
-/// ignores the mouse, so it never gets in the way.
+/// A small ring that follows the cursor and shows what Conductor is about to do with both color and
+/// monochrome center glyphs (so states remain readable without relying on color alone):
+/// - Pinch closing: cyan arc
+/// - Dwell countdown: orange arc + target dot (double dot for 2×, right arrow for right-click)
+/// - Sticky drag lock: orange full ring + padlock glyph
+/// - Ready pose: green arc + checkmark glyph
+/// - Scroll / cruise: purple or green ring + directional chevron (double chevron while cruising)
+/// - Clutch / hot-corner pause: slate/amber ring + pause bars (`||`)
+/// - Target magnetism: subtle dashed outer halo when steadying over a compact button/control.
 @MainActor
 final class CursorRing {
+    private enum Glyph: Equatable {
+        case none
+        case arrow(Int, cruising: Bool)
+        case padlock
+        case pauseBars
+        case readyCheck
+        case dwell(Settings.DwellAction)
+    }
+
     private let window: NSPanel
+    private let snapHalo = CAShapeLayer()
     private let track = CAShapeLayer()
     private let arc = CAShapeLayer()
     private let flash = CAShapeLayer()
-    private let arrow = CAShapeLayer()
-    private var arrowDirection: Int?
+    private let glyphHalo = CAShapeLayer()
+    private let glyph = CAShapeLayer()
+    private var currentGlyph: Glyph = .none
     private var cancellables: Set<AnyCancellable> = []
     private var visible = false
     private let visibilityFlag = OSAllocatedUnfairLock(initialState: false)
@@ -31,7 +46,7 @@ final class CursorRing {
         visibilityFlag.withLock { $0 = showing }
     }
 
-    private static let size: CGFloat = 56
+    private static let size: CGFloat = 62
     private static let radius: CGFloat = 20
 
     init(state: TrackingState, preferences: Preferences) {
@@ -49,30 +64,51 @@ final class CursorRing {
         let center = CGPoint(x: Self.size / 2, y: Self.size / 2)
         let circle = CGPath(ellipseIn: CGRect(x: center.x - Self.radius, y: center.y - Self.radius,
                                               width: Self.radius * 2, height: Self.radius * 2), transform: nil)
+        let outerRadius = Self.radius + 5
+        let haloCircle = CGPath(ellipseIn: CGRect(x: center.x - outerRadius, y: center.y - outerRadius,
+                                                  width: outerRadius * 2, height: outerRadius * 2), transform: nil)
         // The progress arc starts at 12 o'clock and runs clockwise.
         let arcPath = CGMutablePath()
         arcPath.addArc(center: center, radius: Self.radius, startAngle: .pi / 2, endAngle: .pi / 2 - 2 * .pi, clockwise: true)
+
+        snapHalo.path = haloCircle
+        snapHalo.fillColor = nil
+        snapHalo.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.65).cgColor
+        snapHalo.lineWidth = 2
+        snapHalo.lineDashPattern = [4, 4]
+        snapHalo.opacity = 0
+
         for layer in [track, arc] {
             layer.fillColor = nil
             layer.lineWidth = 3.5
             layer.lineCap = .round
         }
         track.path = circle
-        track.strokeColor = NSColor.black.withAlphaComponent(0.25).cgColor
+        track.strokeColor = NSColor.black.withAlphaComponent(0.28).cgColor
         arc.path = arcPath
         arc.strokeEnd = 0
         flash.path = circle
         flash.fillColor = NSColor.white.withAlphaComponent(0.55).cgColor
         flash.opacity = 0
+
+        glyphHalo.fillColor = nil
+        glyphHalo.lineWidth = 4.5
+        glyphHalo.lineCap = .round
+        glyphHalo.lineJoin = .round
+        glyphHalo.strokeColor = NSColor.black.withAlphaComponent(0.55).cgColor
+
+        glyph.fillColor = nil
+        glyph.lineWidth = 2.4
+        glyph.lineCap = .round
+        glyph.lineJoin = .round
+        glyph.strokeColor = NSColor.white.cgColor
+
+        view.layer?.addSublayer(snapHalo)
         view.layer?.addSublayer(track)
         view.layer?.addSublayer(flash)
         view.layer?.addSublayer(arc)
-        arrow.fillColor = nil
-        arrow.lineWidth = 3
-        arrow.lineCap = .round
-        arrow.lineJoin = .round
-        arrow.strokeColor = Self.scrollColor.cgColor
-        view.layer?.addSublayer(arrow)
+        view.layer?.addSublayer(glyphHalo)
+        view.layer?.addSublayer(glyph)
         window.contentView = view
 
         state.$feedback
@@ -87,16 +123,34 @@ final class CursorRing {
     }
 
     private func update(feedback: GestureRecognizer.Feedback, mode: GestureRecognizer.Mode, visible: Bool) {
-        // A cruise keeps the ring up with no hand in view: it's the one sign the page is being scrolled.
         let scrolling = mode == .scrollMode || mode == .scroll || feedback.cruising
-        let (progress, color): (CGFloat, NSColor) = {
-            if scrolling { return (1, feedback.cruiseReady || feedback.cruising ? Self.cruiseColor : Self.scrollColor) }
-            if mode == .waiting { return (feedback.ready, .systemGreen) }
-            if feedback.point > 0.02 { return (feedback.point, .systemIndigo) }
-            if feedback.dwell > 0.02 { return (feedback.dwell, .systemOrange) }
-            return (feedback.pinch, NSColor(calibratedRed: 0.36, green: 0.78, blue: 0.98, alpha: 1))
+        let snapped = feedback.snappedTarget != nil
+        let (progress, color, nextGlyph): (CGFloat, NSColor, Glyph) = {
+            if feedback.hotCorner > 0.02 {
+                return (feedback.hotCorner, .systemYellow, .pauseBars)
+            }
+            if feedback.clutched {
+                return (1, .systemGray, .pauseBars)
+            }
+            if feedback.dragLocked {
+                return (1, .systemOrange, .padlock)
+            }
+            if scrolling {
+                let c = feedback.cruiseReady || feedback.cruising ? Self.cruiseColor : Self.scrollColor
+                return (1, c, .arrow(feedback.scrollDirection, cruising: feedback.cruising))
+            }
+            if mode == .waiting {
+                return (feedback.ready, .systemGreen, feedback.ready > 0.05 ? .readyCheck : .none)
+            }
+            if feedback.point > 0.02 {
+                return (feedback.point, .systemIndigo, .none)
+            }
+            if feedback.dwell > 0.02 {
+                return (feedback.dwell, .systemOrange, .dwell(feedback.dwellAction))
+            }
+            return (feedback.pinch, NSColor(calibratedRed: 0.36, green: 0.78, blue: 0.98, alpha: 1), .none)
         }()
-        let show = visible && (progress > 0.03 || mode == .drag || scrolling)
+        let show = visible && (progress > 0.03 || mode == .drag || scrolling || feedback.dragLocked || feedback.clutched || snapped)
         setShowing(show)
         guard show else {
             if window.isVisible { window.orderOut(nil) }
@@ -104,9 +158,11 @@ final class CursorRing {
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        snapHalo.opacity = snapped && !scrolling && !feedback.dragLocked ? 1 : 0
+        track.opacity = (progress > 0.03 || mode == .drag || scrolling || feedback.dragLocked || feedback.clutched) ? 1 : 0
         arc.strokeColor = color.cgColor
-        arc.strokeEnd = mode == .drag ? 1 : progress
-        setArrow(scrolling ? feedback.scrollDirection : nil)
+        arc.strokeEnd = (mode == .drag || feedback.dragLocked || feedback.clutched) ? 1 : progress
+        setGlyph(nextGlyph, strokeColor: scrolling ? color : .white)
         CATransaction.commit()
         moveToCursor()
         if !window.isVisible { window.orderFrontRegardless() }
@@ -135,26 +191,58 @@ final class CursorRing {
     /// The scroll ring once opening the hand would keep the page moving, and while it does.
     private static let cruiseColor = NSColor.systemGreen
 
-    /// A chevron pointing the way the page scrolls, a short bar at rest, or nothing outside scroll mode.
-    private func setArrow(_ direction: Int?) {
-        guard direction != arrowDirection else { return }
-        arrowDirection = direction
+    private func setGlyph(_ next: Glyph, strokeColor: NSColor) {
+        glyph.strokeColor = strokeColor.cgColor
+        guard next != currentGlyph else { return }
+        currentGlyph = next
         let c = Self.size / 2
         let path = CGMutablePath()
-        switch direction {
-        case .some(0):
-            path.move(to: CGPoint(x: c - 6, y: c))
-            path.addLine(to: CGPoint(x: c + 6, y: c))
-        case .some(let d):
-            // AppKit y grows upward, so scrolling down the page (1) points the tip down.
-            let tip = CGFloat(-d) * 5
-            path.move(to: CGPoint(x: c - 7, y: c - tip))
-            path.addLine(to: CGPoint(x: c, y: c + tip))
-            path.addLine(to: CGPoint(x: c + 7, y: c - tip))
+        switch next {
         case .none:
             break
+        case .arrow(0, _):
+            path.move(to: CGPoint(x: c - 6, y: c))
+            path.addLine(to: CGPoint(x: c + 6, y: c))
+        case .arrow(let d, let cruising):
+            let tip = CGFloat(-d) * 5
+            let offsets: [CGFloat] = cruising ? [-3, 3] : [0]
+            for dy in offsets {
+                path.move(to: CGPoint(x: c - 6.5, y: c - tip + dy))
+                path.addLine(to: CGPoint(x: c, y: c + tip + dy))
+                path.addLine(to: CGPoint(x: c + 6.5, y: c - tip + dy))
+            }
+        case .padlock:
+            // Padlock body + shackle so Sticky Drag is unmistakable without color.
+            path.addRoundedRect(in: CGRect(x: c - 5.5, y: c - 6.5, width: 11, height: 8), cornerWidth: 1.5, cornerHeight: 1.5)
+            path.move(to: CGPoint(x: c - 3.5, y: c + 1.5))
+            path.addLine(to: CGPoint(x: c - 3.5, y: c + 4.5))
+            path.addArc(center: CGPoint(x: c, y: c + 4.5), radius: 3.5, startAngle: .pi, endAngle: 0, clockwise: true)
+            path.addLine(to: CGPoint(x: c + 3.5, y: c + 1.5))
+        case .pauseBars:
+            path.move(to: CGPoint(x: c - 3.5, y: c - 5.5))
+            path.addLine(to: CGPoint(x: c - 3.5, y: c + 5.5))
+            path.move(to: CGPoint(x: c + 3.5, y: c - 5.5))
+            path.addLine(to: CGPoint(x: c + 3.5, y: c + 5.5))
+        case .readyCheck:
+            path.move(to: CGPoint(x: c - 5.5, y: c - 0.5))
+            path.addLine(to: CGPoint(x: c - 1.5, y: c - 4.5))
+            path.addLine(to: CGPoint(x: c + 6, y: c + 4.5))
+        case .dwell(.doubleClick):
+            path.addEllipse(in: CGRect(x: c - 5.5, y: c - 2, width: 4, height: 4))
+            path.addEllipse(in: CGRect(x: c + 1.5, y: c - 2, width: 4, height: 4))
+        case .dwell(.rightClick):
+            path.move(to: CGPoint(x: c - 3, y: c - 5))
+            path.addLine(to: CGPoint(x: c + 4, y: c))
+            path.addLine(to: CGPoint(x: c - 3, y: c + 5))
+        case .dwell(.dragLock):
+            path.addRoundedRect(in: CGRect(x: c - 4.5, y: c - 5.5, width: 9, height: 7), cornerWidth: 1.5, cornerHeight: 1.5)
+            path.move(to: CGPoint(x: c - 2.5, y: c + 1.5))
+            path.addArc(center: CGPoint(x: c, y: c + 3.5), radius: 2.5, startAngle: .pi, endAngle: 0, clockwise: true)
+        case .dwell:
+            path.addEllipse(in: CGRect(x: c - 2.5, y: c - 2.5, width: 5, height: 5))
         }
-        arrow.path = path
+        glyphHalo.path = path
+        glyph.path = path
     }
 
     private func moveToCursor() {
@@ -163,6 +251,7 @@ final class CursorRing {
     }
 
     private func flashClick() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1
         fade.toValue = 0

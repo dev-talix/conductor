@@ -54,12 +54,12 @@ The cursor follows your index knuckle, so move your whole hand rather than just 
 
 ## Make it fit your setup
 
-- **Your own bindings.** Assign gestures to clicks, shortcuts, held keys, scroll, zoom, pause, or display switching in Settings > Gestures. Give individual apps their own profiles.
-- **Dwell click and presets.** Click by holding the cursor still, choose either hand, and adjust movement with the Standard, Steadier, or Bigger movements presets.
+- **Your own bindings.** Assign gestures to clicks, double-click, sticky drag, clutch, shortcuts, held keys, scroll, zoom, Dictation, on-screen keyboard, Mission Control, Undo/Copy/Paste, pause, or display switching in Settings > Gestures. Give individual apps their own profiles.
+- **Assistive controls & dwell.** Multi-action dwell click, non-activating floating Action Bar, background Accessibility target magnetism for small buttons, hands-free hot-corner pause/resume, sticky drag, and a micro-reach control box down to 15% frame size.
 - **Several displays.** Map your hand to all screens, the main display, the display under the cursor, or the one your head is turned toward. Pointing can switch displays by hand.
-- **Push-to-talk.** Bind a gesture to hold a key. The Gestures tab has a quick setup option for holding Right Command for push-to-talk dictation.
+- **Push-to-talk & Dictation.** Trigger macOS Dictation directly from a gesture or the Action Bar, or bind **Hold a key** (Right Command preset included) for third-party push-to-talk apps.
 - **Launch at login & sleep recovery.** Start Conductor at login and auto-start tracking in **Settings > Hands**. Tracking pauses cleanly during Mac sleep or screen lock and fails over if an external camera disconnects.
-- **Visible feedback.** The cursor ring shows gesture progress. Optional sounds and VoiceOver announcements mark control changes.
+- **Visible feedback.** The cursor ring uses colorblind-safe center glyphs (padlock, arrows, pause bars, dwell markers) alongside optional sounds and VoiceOver announcements, respecting Reduce Motion.
 
 See [control and accessibility](docs/user-guide.md#control-and-accessibility),
 [multiple displays](docs/user-guide.md#multiple-displays), and [tuning](docs/user-guide.md#tuning).

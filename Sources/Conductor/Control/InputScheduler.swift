@@ -149,6 +149,8 @@ final class InputScheduler: @unchecked Sendable {
                 case .move(let point):
                     glide.aim(at: point, from: cursor() ?? sink.location, at: clock())
                     startGlideTimer()
+                case .cancelGlide:
+                    stopGlide()
                 case .leftDown, .releaseAll:
                     stopGlide()
                     sink.send(command)

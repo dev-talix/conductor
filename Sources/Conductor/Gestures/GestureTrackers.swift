@@ -230,16 +230,18 @@ struct DwellTracker {
         anchor = nil
     }
 
+    /// Returns `(fired: true, progress: 1)` when the stillness hold completes; callers dispatch
+    /// whichever dwell action (click, double-click, right-click, sticky drag, scroll mode, menu) is active.
     mutating func update(at point: CGPoint, time: TimeInterval,
-                         config: GestureRecognizer.Config) -> ([GestureRecognizer.Action], CGFloat) {
+                         config: GestureRecognizer.Config) -> (fired: Bool, progress: CGFloat) {
         if rearm {
             rearm = false
             blockedAt = point
             anchor = nil
-            return ([], 0)
+            return (false, 0)
         }
         if let blocked = blockedAt {
-            guard point.distance(to: blocked) > config.dwellRadius * 2 else { return ([], 0) }
+            guard point.distance(to: blocked) > config.dwellRadius * 2 else { return (false, 0) }
             blockedAt = nil
         }
         if let anchor, point.distance(to: anchor) <= config.dwellRadius {
@@ -247,13 +249,95 @@ struct DwellTracker {
             if progress >= 1 {
                 self.anchor = nil
                 blockedAt = point
-                return ([.leftDown(clickCount: 1), .leftUp(clickCount: 1)], 1)
+                return (true, 1)
             }
-            return ([], progress)
+            return (false, progress)
         }
         anchor = point
         start = time
-        return ([], 0)
+        return (false, 0)
+    }
+}
+
+/// Detects pushing the hand just outside a chosen corner of the control box to toggle hands-free
+/// pause and resume without touching the screen's own corner UI (Apple menu, close buttons, Control
+/// Center) and without needing a keyboard shortcut or pinch gesture.
+struct HotCornerPauseTracker {
+    /// Overshoot past the `[0, 1]` control box boundary required to engage (in box-width/height units).
+    /// Keeps the entire `[0, 1] x [0, 1]` screen area free of accidental corner triggers while staying
+    /// reachable inside the camera frame margin even for maximum-size fitted boxes.
+    static let enterOvershoot: CGFloat = 0.015
+    /// Must pull back at least this far inside the box before the corner can trigger again.
+    static let exitInset: CGFloat = 0.03
+    /// Seconds to hold in the corner before toggling pause.
+    static let holdDuration: TimeInterval = 0.8
+
+    private var enteredAt: TimeInterval?
+    private var rearmRequired = false
+
+    mutating func reset() {
+        enteredAt = nil
+        rearmRequired = false
+    }
+
+    /// Clears only in-progress hold timing on a brief tracking drop while keeping `rearmRequired`
+    /// latched so a single missed frame can never re-trigger pause/resume while parked in the corner.
+    mutating func clearHoldProgress() {
+        enteredAt = nil
+    }
+
+    /// Evaluates UNCLAMPED box-normalized view coordinates (0...1 spans the control box, top-left origin).
+    mutating func update(normalizedViewPoint point: CGPoint, corner: Settings.HotCorner,
+                         at time: TimeInterval) -> (toggled: Bool, progress: CGFloat) {
+        guard corner != .none else {
+            reset()
+            return (false, 0)
+        }
+        let inEnter = Self.contains(point, corner: corner)
+        let inExitZone = Self.withinExitZone(point, corner: corner)
+        if rearmRequired {
+            if !inExitZone { rearmRequired = false }
+            enteredAt = nil
+            return (false, 0)
+        }
+        guard inEnter else {
+            enteredAt = nil
+            return (false, 0)
+        }
+        let start = enteredAt ?? time
+        enteredAt = start
+        let progress = CGFloat((time - start) / Self.holdDuration).clamped(to: 0...1)
+        if progress >= 1 {
+            enteredAt = nil
+            rearmRequired = true
+            return (true, 1)
+        }
+        return (false, progress)
+    }
+
+    /// True when the unclamped box-normalized point sits beyond the chosen box corner.
+    static func contains(_ point: CGPoint, corner: Settings.HotCorner) -> Bool {
+        let lo = -enterOvershoot
+        let hi = 1 + enterOvershoot
+        switch corner {
+        case .none: return false
+        case .topLeft: return point.x <= lo && point.y <= lo
+        case .topRight: return point.x >= hi && point.y <= lo
+        case .bottomLeft: return point.x <= lo && point.y >= hi
+        case .bottomRight: return point.x >= hi && point.y >= hi
+        }
+    }
+
+    private static func withinExitZone(_ point: CGPoint, corner: Settings.HotCorner) -> Bool {
+        let lo = exitInset
+        let hi = 1 - exitInset
+        switch corner {
+        case .none: return false
+        case .topLeft: return point.x <= lo && point.y <= lo
+        case .topRight: return point.x >= hi && point.y <= lo
+        case .bottomLeft: return point.x <= lo && point.y >= hi
+        case .bottomRight: return point.x >= hi && point.y >= hi
+        }
     }
 }
 
@@ -301,25 +385,37 @@ struct TwoFingerPoseTracker {
     }
 }
 
-/// Holds scroll-mode active state, neutral lever settling, and fist-exit hold timing.
+/// Holds scroll-mode active state, neutral lever settling, and fist/rest exit hold timing.
 struct ScrollModeTracker {
+    /// Seconds resting motionless in the lever dead zone to exit scroll mode when entered from
+    /// Dwell or the Action Bar (so dwell-only users without a fist or hot corner are never trapped).
+    static let externalRestExitHold: TimeInterval = 2.0
+
     private(set) var active = false
+    /// True when entered from Dwell or the Action Bar rather than a bound scrollMode gesture.
+    private(set) var enteredExternally = false
     var switchHeld: Trigger?
     var neutral: (y: CGFloat, lockedAt: TimeInterval)?
     var fistSince: TimeInterval?
+    /// When the hand began resting inside the dead zone during externally entered scroll mode.
+    var externalRestSince: TimeInterval?
 
-    mutating func enter(heldBy trigger: Trigger?) {
+    mutating func enter(heldBy trigger: Trigger?, external: Bool = false) {
         active = true
+        enteredExternally = external
         switchHeld = trigger
         neutral = nil
+        externalRestSince = nil
     }
 
     mutating func leave() -> Bool {
         guard active else { return false }
         active = false
+        enteredExternally = false
         switchHeld = nil
         neutral = nil
         fistSince = nil
+        externalRestSince = nil
         return true
     }
 
@@ -339,5 +435,6 @@ struct ScrollModeTracker {
     mutating func clearTransient() {
         neutral = nil
         fistSince = nil
+        externalRestSince = nil
     }
 }
