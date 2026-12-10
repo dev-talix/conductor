@@ -23,6 +23,20 @@ struct Settings: Codable, Equatable, Sendable {
     var requireReadyPose = true
     var dwellClick = false
     var dwellTime = 0.8
+    /// Action fired when holding the cursor still in dwell mode.
+    var dwellAction = DwellAction.leftClick
+    /// Automatically return `dwellAction` to left click after one double-click, right-click, or sticky drag.
+    var dwellResetToLeftClick = true
+    /// Gently pull slow cursor movement toward compact interactive UI controls via Accessibility.
+    var targetMagnetism = true
+    /// Pull strength for Accessibility target magnetism (0 = off, 1 = strong).
+    var magnetStrength = 0.45
+    /// Show the non-activating floating assistive action bar for one-tap/dwell clicks, scroll, dictation, and pause.
+    var showActionBar = false
+    /// Optional screen corner where holding your hand for 0.8 s pauses or resumes hand control completely hands-free.
+    var hotCornerPause = HotCorner.none
+    /// Opt-in: in trackpad (relative) mode, holding your other hand open acts as a clutch to reposition without moving the cursor.
+    var relativeClutch = false
     var showCursorRing = true
     var showHandMap = false
     var soundCues = false
@@ -100,6 +114,9 @@ struct Settings: Codable, Equatable, Sendable {
     func normalized() -> Settings {
         var settings = self
         settings.setPinchEngage(pinchEngage)
+        settings.boxWidth = max(0.15, min(1.0, boxWidth))
+        settings.boxHeight = max(0.15, min(1.0, boxHeight))
+        settings.magnetStrength = max(0.0, min(1.0, magnetStrength))
         settings.calibratedBox = calibratedBox.flatMap(ControlBox.fitted)
         if pinchDeadZone == Self.retiredPinchDeadZone { settings.pinchDeadZone = Settings().pinchDeadZone }
         if !HotKey.isValidGlobalShortcut(settings.toggleHotKey) { settings.toggleHotKey = HotKey.defaultShortcut }
@@ -189,6 +206,47 @@ struct Settings: Codable, Equatable, Sendable {
             switch self {
             case .standard480p: return "Standard (640×480, taller view)"
             case .hd720p: return "HD (1280×720, sharper fingers)"
+            }
+        }
+    }
+
+    /// Which action fires when holding the cursor still in Dwell mode.
+    enum DwellAction: String, CaseIterable, Identifiable, Codable, Sendable {
+        case leftClick, doubleClick, rightClick, dragLock, scrollMode, actionMenu
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .leftClick: return "Left click"
+            case .doubleClick: return "Double click"
+            case .rightClick: return "Right click"
+            case .dragLock: return "Sticky drag"
+            case .scrollMode: return "Scroll mode"
+            case .actionMenu: return "Action bar"
+            }
+        }
+        var shortTitle: String {
+            switch self {
+            case .leftClick: return "Click"
+            case .doubleClick: return "2×"
+            case .rightClick: return "Right"
+            case .dragLock: return "Drag"
+            case .scrollMode: return "Scroll"
+            case .actionMenu: return "Menu"
+            }
+        }
+    }
+
+    /// Corner of the control box used for hands-free pause/resume.
+    enum HotCorner: String, CaseIterable, Identifiable, Codable, Sendable {
+        case none, topLeft, topRight, bottomLeft, bottomRight
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .none: return "Off"
+            case .topLeft: return "Top left"
+            case .topRight: return "Top right"
+            case .bottomLeft: return "Bottom left"
+            case .bottomRight: return "Bottom right"
             }
         }
     }
