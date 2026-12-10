@@ -61,6 +61,8 @@ struct Settings: Codable, Equatable, Sendable {
     var appProfiles: [String: AppProfile] = [:]
     /// Nil means automatic: see CameraPlacement.resolve.
     var cameraPlacement: CameraPlacement?
+    /// Centralized per-user gesture thresholds and optional per-finger pinch overrides.
+    var thresholds = TrackingThresholds()
     /// Head angles per display from look calibration. Nil until calibrated; `lookedAt` needs it.
     var lookModel: LookModel?
 
@@ -93,6 +95,7 @@ struct Settings: Codable, Equatable, Sendable {
         settings.calibratedBox = calibratedBox.flatMap(ControlBox.fitted)
         if pinchDeadZone == Self.retiredPinchDeadZone { settings.pinchDeadZone = Settings().pinchDeadZone }
         if !HotKey.isValidGlobalShortcut(settings.toggleHotKey) { settings.toggleHotKey = HotKey.defaultShortcut }
+        settings.thresholds = settings.thresholds.normalized()
         settings.gestureMap.addMissingTriggers()
         for id in settings.appProfiles.keys { settings.appProfiles[id]?.map.addMissingTriggers() }
         return settings

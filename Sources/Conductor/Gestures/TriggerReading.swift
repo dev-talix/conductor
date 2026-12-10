@@ -22,8 +22,9 @@ struct TriggerReading: Equatable {
         case .indexPinch, .middlePinch, .ringPinch, .littlePinch:
             let tip = trigger.fingertip!
             let distance = hand.normalizedDistance(.thumbTip, tip)
+            let engage = config.effectivePinchEngage(for: trigger)
             return TriggerReading(value: distance,
-                                  canStart: (distance ?? .infinity) < config.pinchEngage
+                                  canStart: (distance ?? .infinity) < engage
                                       && pinchFingerClear(hand, tip, config: config))
         case .fist:
             return TriggerReading(value: nil, canStart: hand.isFist)
@@ -31,7 +32,7 @@ struct TriggerReading: Equatable {
             return TriggerReading(value: nil, canStart: hand.isTwoFingerPose)
         case .crossedFingers:
             // Only a held cross may lean on the last joints (see HandPose.fingerCross).
-            let cross = hand.fingerCross(holding: false)
+            let cross = hand.fingerCross(holding: false, facingWidth: config.facingCameraWidth)
             return TriggerReading(value: cross, canStart: (cross ?? -.infinity) > config.crossEngage)
         case .indexPoint:
             let direction = pointDirection(hand, config: config)
@@ -51,8 +52,9 @@ struct TriggerReading: Equatable {
     }
 
     /// The ready pose isn't a trigger, but it's read the same way: the thumb out, and the open hand.
-    static func readyPose(_ hand: HandPose) -> TriggerReading {
-        TriggerReading(value: hand.normalizedDistance(.thumbTip, .indexMCP), canStart: hand.isOpenHand)
+    static func readyPose(_ hand: HandPose, config: GestureRecognizer.Config = GestureRecognizer.Config()) -> TriggerReading {
+        TriggerReading(value: hand.normalizedDistance(.thumbTip, .indexMCP),
+                       canStart: hand.isOpenHand(thumbOut: config.openHandThumbOut))
     }
 
     /// Whether a pinch on this finger can be told from the picture, however close the tips are.
@@ -68,7 +70,7 @@ struct TriggerReading: Equatable {
     /// the sign, and nil when the finger looks too short to read, which is a finger aimed at the
     /// lens. The larger axis wins, so a slightly tilted finger still reads as up or down.
     private static func pointDirection(_ hand: HandPose, config: GestureRecognizer.Config) -> Direction? {
-        guard hand.isPointingSign, let v = hand.indexVector,
+        guard hand.isPointingSign(thumbOut: config.pointingThumbOut), let v = hand.indexVector,
               (hand.visibleLength(of: .indexTip) ?? 0) >= config.minimumFingerLength else { return nil }
         // Vision x grows to the camera's right. With mirroring that is the user's left.
         let dx = v.dx * (config.mirrored ? -1 : 1)

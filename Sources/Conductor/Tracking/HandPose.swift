@@ -112,9 +112,9 @@ struct HandPose: Equatable {
     /// Once a cross has started, the last joints can support it even if visible tips jitter apart.
     /// They cannot start a cross while both tips are visible: ordinary touching fingers can put
     /// these joints past each other too.
-    func fingerCross(holding: Bool) -> CGFloat? {
+    func fingerCross(holding: Bool, facingWidth: CGFloat = HandPose.facingCameraWidth) -> CGFloat? {
         guard let index = self[.indexMCP], let little = self[.littleMCP], let width = palmWidth, width > 0,
-              let scale, width / scale >= Self.facingCameraWidth,
+              let scale, width / scale >= facingWidth,
               !isCurled(.indexTip, .indexPIP), !isCurled(.middleTip, .middlePIP) else { return nil }
         // Unit vector from the little knuckle toward the index knuckle.
         let ax = (index.x - little.x) / width, ay = (index.y - little.y) / width
@@ -133,7 +133,9 @@ struct HandPose: Equatable {
 
     /// True when all four fingers are straight and the thumb is out and away from the index finger.
     /// This is the "ready" pose: a flat, open hand. A curled typing hand or a pinch never matches.
-    var isOpenHand: Bool {
+    var isOpenHand: Bool { isOpenHand(thumbOut: Self.openHandThumbOut) }
+
+    func isOpenHand(thumbOut minimumThumbOut: CGFloat) -> Bool {
         guard let wrist = self[.wrist] else { return false }
         let fingers: [(tip: HandJoint, pip: HandJoint)] = [
             (.indexTip, .indexPIP), (.middleTip, .middlePIP), (.ringTip, .ringPIP), (.littleTip, .littlePIP),
@@ -145,7 +147,7 @@ struct HandPose: Equatable {
         }
         guard let thumbOut = normalizedDistance(.thumbTip, .indexMCP),
               let thumbToIndex = normalizedDistance(.thumbTip, .indexTip) else { return false }
-        return thumbOut > Self.openHandThumbOut && thumbToIndex > 0.6
+        return thumbOut > minimumThumbOut && thumbToIndex > 0.6
     }
 
     /// All four fingers found and none of them curled, on a hand whose wrist the camera saw this
@@ -197,11 +199,13 @@ struct HandPose: Equatable {
     /// Index straight, the other three curled, and the thumb held out: the pointing sign. A relaxed
     /// pointing hand rests the thumb on the curled fingers, and that doesn't count, so hovering with
     /// one finger out can't fire whatever the sign is bound to.
-    var isPointingSign: Bool {
+    var isPointingSign: Bool { isPointingSign(thumbOut: Self.pointingThumbOut) }
+
+    func isPointingSign(thumbOut minimumThumbOut: CGFloat) -> Bool {
         guard othersCurled, let wrist = self[.wrist], let tip = self[.indexTip], let pip = self[.indexPIP],
               tip.distance(to: wrist) > pip.distance(to: wrist) * 1.1,
               let thumbOut = normalizedDistance(.thumbTip, .indexMCP) else { return false }
-        return thumbOut > Self.pointingThumbOut
+        return thumbOut > minimumThumbOut
     }
 
     /// Thumb tip to index knuckle, in hand scales, past which the thumb counts as out for the sign.
