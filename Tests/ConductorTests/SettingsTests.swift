@@ -144,4 +144,28 @@ final class SettingsTests: XCTestCase {
         settings.pinchDeadZone = 0.02
         XCTAssertEqual(settings.normalized().pinchDeadZone, 0.02)
     }
+
+    func testDiagnosticsDefaultOffAndExistingUploadConsentPreservesRecording() throws {
+        let fresh = Settings()
+        XCTAssertFalse(fresh.recordLogs)
+        XCTAssertFalse(fresh.uploadLogs)
+        XCTAssertFalse(fresh.startTrackingOnLaunch)
+        XCTAssertEqual(fresh.toggleHotKey, HotKey.defaultShortcut)
+
+        // Existing install blob predating `recordLogs` with `uploadLogs: true` keeps recording on.
+        var legacyBlob = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(Settings())) as? [String: Any])
+        legacyBlob["recordLogs"] = nil
+        legacyBlob["uploadLogs"] = true
+        let decoded = try XCTUnwrap(Settings(stored: JSONSerialization.data(withJSONObject: legacyBlob)))
+        XCTAssertTrue(decoded.uploadLogs)
+        XCTAssertTrue(decoded.recordLogs)
+
+        // Fast-path full decode preserves custom hotkey and startup preference.
+        var custom = Settings()
+        custom.startTrackingOnLaunch = true
+        custom.recordLogs = true
+        custom.toggleHotKey = Shortcut(keyCode: 0, modifiers: CGEventFlags.maskCommand.rawValue)
+        let roundTripped = try XCTUnwrap(Settings(stored: JSONEncoder().encode(custom)))
+        XCTAssertEqual(roundTripped, custom)
+    }
 }

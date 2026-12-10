@@ -46,7 +46,13 @@ enum Gzip {
                         finished = result == Z_STREAM_END
                         return buffer.count - Int(stream.avail_out)
                     }
-                    if produced > 0 { try output.write(contentsOf: Data(out[0..<produced])) }
+                    if produced > 0 {
+                        try out.withUnsafeMutableBufferPointer { buffer in
+                            guard let base = buffer.baseAddress else { return }
+                            let slice = Data(bytesNoCopy: base, count: produced, deallocator: .none)
+                            try output.write(contentsOf: slice)
+                        }
+                    }
                 } while stream.avail_out == 0
             }
         }

@@ -1,15 +1,17 @@
 import Darwin
 import Foundation
 
-/// Owns the file handle and a bounded queue. Only the worker encodes or writes records.
+/// Owns the file handle and a bounded queue. Only the worker formats, encodes, or writes records.
 final class GestureLogWriter: @unchecked Sendable {
     enum Line {
+        case rawFrame(GestureLog.RawFrame)
         case frame(GestureLog.Frame)
         case setup(GestureLog.Setup, Double)
         case note(GestureLog.Note)
 
         func encode(with encoder: JSONEncoder) throws -> Data {
             switch self {
+            case .rawFrame(let raw): return try encoder.encode(GestureLog.format(raw))
             case .frame(let frame): return try encoder.encode(frame)
             case .setup(let setup, let time): return try encoder.encode(SetupLine(time: time, setup: setup))
             case .note(let note): return try encoder.encode(note)
@@ -131,11 +133,22 @@ final class GestureLogWriter: @unchecked Sendable {
         condition.unlock()
     }
 
-    func finishAndWait() {
+    /// Waits for drain and finalization. Pass a `timeout` on shutdown so a stuck disk or file lock
+    /// cannot hang app termination indefinitely.
+    @discardableResult
+    func finishAndWait(timeout: TimeInterval? = nil) -> Bool {
         finish(completion: {})
+        let deadline = timeout.map { Date(timeIntervalSinceNow: $0) }
         condition.lock()
-        while !finished { condition.wait() }
-        condition.unlock()
+        defer { condition.unlock() }
+        while !finished {
+            if let deadline {
+                if !condition.wait(until: deadline) { return finished }
+            } else {
+                condition.wait()
+            }
+        }
+        return true
     }
 
     private func scheduleDrain() {
@@ -146,7 +159,13 @@ final class GestureLogWriter: @unchecked Sendable {
 
     private func drain() {
         let encoder = JSONEncoder()
+        var batch: [Line] = []
+        batch.reserveCapacity(capacity)
+        var buffer = Data()
+        buffer.reserveCapacity(64 * 1024)
+
         while true {
+            batch.removeAll(keepingCapacity: true)
             condition.lock()
             if lines.isEmpty {
                 if finishing {
@@ -158,30 +177,40 @@ final class GestureLogWriter: @unchecked Sendable {
                 }
                 return
             }
-            let line = lines.removeFirst()
-            stats.pendingLines = lines.count
+            swap(&batch, &lines)
+            stats.pendingLines = 0
             condition.unlock()
+
+            buffer.removeAll(keepingCapacity: true)
             let encodeStart = DispatchTime.now().uptimeNanoseconds
-            let data: Data
-            do {
-                var encoded = try line.encode(with: encoder)
-                encoded.append(0x0A)
-                data = encoded
-            } catch {
-                condition.lock()
-                stats.failedLines += 1
-                condition.unlock()
-                NSLog("Conductor: gesture log encoding failed: \(error)")
-                continue
+            var encodedCount = 0
+            var encodeFailures = 0
+            for line in batch {
+                do {
+                    let encoded = try line.encode(with: encoder)
+                    buffer.append(encoded)
+                    buffer.append(0x0A)
+                    encodedCount += 1
+                } catch {
+                    encodeFailures += 1
+                    NSLog("Conductor: gesture log encoding failed: \(error)")
+                }
             }
             let encodeMs = elapsed(encodeStart)
+            if encodeFailures > 0 {
+                condition.lock()
+                stats.failedLines += encodeFailures
+                condition.unlock()
+            }
+            guard encodedCount > 0 else { continue }
+
             let writeStart = DispatchTime.now().uptimeNanoseconds
             do {
                 try beforeWrite?()
-                try handle.write(contentsOf: data)
+                try handle.write(contentsOf: buffer)
                 let writeMs = elapsed(writeStart)
                 condition.lock()
-                stats.writtenLines += 1
+                stats.writtenLines += encodedCount
                 stats.encodeMs = encodeMs
                 stats.maxEncodeMs = max(stats.maxEncodeMs, encodeMs)
                 stats.writeMs = writeMs
@@ -189,7 +218,7 @@ final class GestureLogWriter: @unchecked Sendable {
                 condition.unlock()
             } catch {
                 condition.lock()
-                stats.failedLines += 1
+                stats.failedLines += encodedCount
                 stats.droppedLines += lines.count
                 lines.removeAll(keepingCapacity: true)
                 stats.pendingLines = 0
