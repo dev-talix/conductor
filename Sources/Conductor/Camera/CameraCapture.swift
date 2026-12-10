@@ -1,18 +1,41 @@
 import AVFoundation
+import Foundation
 
-/// Thin AVCaptureSession wrapper. Frames arrive on `queue` through `onFrame`.
-final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+/// Thin AVCaptureSession wrapper. All session mutations run serialized on `queue`, and frames
+/// arrive on `queue` through `onFrame`.
+final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
     let queue = DispatchQueue(label: "com.talix.conductor.camera", qos: .userInteractive)
     var onFrame: ((CMSampleBuffer) -> Void)?
     /// Runs on the capture queue with the dropped frame's timing and AVFoundation's reason.
     var onDroppedFrame: ((CMSampleBuffer, String?) -> Void)?
-    private(set) var pixelFormat: OSType?
+    /// Runs on the capture queue when the active camera fails, disconnects without fallback, or recovers.
+    var onError: ((String?) -> Void)?
+    /// Runs on the capture queue only when the active camera device actually changed.
+    var onDeviceChanged: ((AVCaptureDevice?) -> Void)?
 
     private let output = AVCaptureVideoDataOutput()
     private let useBGRAForBenchmark: Bool
     private var configured = false
+    private var wantsRunning = false
     private var input: AVCaptureDeviceInput?
+    private var preferredDeviceID: String?
+    private var idleFrameRateRequested = false
+    private var hardwareIdleActive = false
+    private var observers: [NSObjectProtocol] = []
+    private var _pixelFormat: OSType?
+    private let formatLock = NSLock()
+
+    var pixelFormat: OSType? {
+        formatLock.lock(); defer { formatLock.unlock() }
+        return _pixelFormat
+    }
+
+    private func setPixelFormat(_ format: OSType?) {
+        formatLock.lock()
+        _pixelFormat = format
+        formatLock.unlock()
+    }
 
     enum SetupError: Error { case noCamera, cannotAddInput, cannotAddOutput, unsupportedPixelFormat }
 
@@ -20,6 +43,13 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     init(useBGRAForBenchmark: Bool = ProcessInfo.processInfo.environment["CONDUCTOR_CAMERA_BGRA"] == "1") {
         self.useBGRAForBenchmark = useBGRAForBenchmark
         super.init()
+        installObservers()
+    }
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     static func preferredPixelFormat(from available: [OSType], useBGRAForBenchmark: Bool = false) -> OSType? {
@@ -58,75 +88,241 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         preferredDevice(id: id)?.deviceType == .builtInWideAngleCamera
     }
 
+    /// Configures the capture session on `queue` so session state is never raced across threads.
+    /// Resolves `device` on the caller's thread before entering `queue` to avoid stalling frames.
     func configure(deviceID: String?) throws {
-        guard !configured else { return }
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        // 640x480 is plenty for hand pose and keeps Vision well under a frame budget at 30 fps.
-        session.sessionPreset = .vga640x480
+        let resolvedDevice = Self.preferredDevice(id: deviceID)
+        try queue.sync {
+            preferredDeviceID = deviceID
+            if configured {
+                if let resolvedDevice, resolvedDevice.uniqueID != input?.device.uniqueID {
+                    _ = switchDeviceOwned(to: resolvedDevice, notify: false)
+                }
+                return
+            }
+            guard let device = resolvedDevice else { throw SetupError.noCamera }
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            // 640x480 is plenty for hand pose and keeps Vision well under a frame budget at 30 fps.
+            session.sessionPreset = .vga640x480
 
-        guard let device = Self.preferredDevice(id: deviceID) else { throw SetupError.noCamera }
-        let input = try AVCaptureDeviceInput(device: device)
-        guard session.canAddInput(input) else { throw SetupError.cannotAddInput }
-        session.addInput(input)
-        self.input = input
+            let deviceInput = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(deviceInput) else { throw SetupError.cannotAddInput }
+            session.addInput(deviceInput)
+            self.input = deviceInput
 
-        output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: queue)
-        guard session.canAddOutput(output) else { throw SetupError.cannotAddOutput }
-        session.addOutput(output)
-        guard let format = Self.preferredPixelFormat(from: output.availableVideoPixelFormatTypes,
-                                                    useBGRAForBenchmark: useBGRAForBenchmark) else {
-            session.removeOutput(output)
-            session.removeInput(input)
-            self.input = nil
-            throw SetupError.unsupportedPixelFormat
+            output.alwaysDiscardsLateVideoFrames = true
+            output.setSampleBufferDelegate(self, queue: queue)
+            guard session.canAddOutput(output) else {
+                session.removeInput(deviceInput)
+                self.input = nil
+                throw SetupError.cannotAddOutput
+            }
+            session.addOutput(output)
+            guard let format = Self.preferredPixelFormat(from: output.availableVideoPixelFormatTypes,
+                                                         useBGRAForBenchmark: useBGRAForBenchmark) else {
+                session.removeOutput(output)
+                session.removeInput(deviceInput)
+                self.input = nil
+                throw SetupError.unsupportedPixelFormat
+            }
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
+            setPixelFormat(format)
+            configured = true
         }
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
-        pixelFormat = format
-        configured = true
     }
 
     /// Swaps the camera on a configured session without stopping it. Runs on the camera queue so it
-    /// can't interleave with start and stop.
+    /// can't interleave with start, stop, or failover.
     /// Resolve the device on the caller's thread (`preferredDevice`): discovery can be slow, and
     /// this queue also carries frames.
-    func switchDevice(to device: AVCaptureDevice?) {
+    func switchDevice(to device: AVCaptureDevice?, preferredID: String? = nil) {
         queue.async { [self] in
-            guard configured, let device, device.uniqueID != input?.device.uniqueID,
-                  let newInput = try? AVCaptureDeviceInput(device: device) else { return }
-            session.beginConfiguration()
-            if let input { session.removeInput(input) }
-            if session.canAddInput(newInput) {
-                session.addInput(newInput)
-                if let format = Self.preferredPixelFormat(from: output.availableVideoPixelFormatTypes,
-                                                         useBGRAForBenchmark: useBGRAForBenchmark) {
-                    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
-                    pixelFormat = format
-                    input = newInput
-                } else {
-                    session.removeInput(newInput)
-                    if let input { session.addInput(input) }
-                }
-            } else if let input {
-                session.addInput(input) // put the old one back rather than end up with no camera
-            }
-            session.commitConfiguration()
+            preferredDeviceID = preferredID
+            guard configured, let device else { return }
+            _ = switchDeviceOwned(to: device, notify: false)
         }
+    }
+
+    /// Camera queue only. Returns true only when the session input actually switched to `device`.
+    @discardableResult
+    private func switchDeviceOwned(to device: AVCaptureDevice, notify: Bool) -> Bool {
+        guard device.uniqueID != input?.device.uniqueID else { return false }
+        guard let newInput = try? AVCaptureDeviceInput(device: device) else {
+            onError?("Couldn't switch camera to \(device.localizedName).")
+            return false
+        }
+        session.beginConfiguration()
+        if let input { session.removeInput(input) }
+        var switched = false
+        if session.canAddInput(newInput) {
+            session.addInput(newInput)
+            if let format = Self.preferredPixelFormat(from: output.availableVideoPixelFormatTypes,
+                                                      useBGRAForBenchmark: useBGRAForBenchmark) {
+                output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
+                setPixelFormat(format)
+                input = newInput
+                idleFrameRateRequested = false
+                hardwareIdleActive = false
+                switched = true
+            } else {
+                session.removeInput(newInput)
+                if let input { session.addInput(input) }
+            }
+        } else if let input {
+            session.addInput(input)
+        }
+        session.commitConfiguration()
+        if switched {
+            onError?(nil)
+            if notify { onDeviceChanged?(input?.device) }
+        } else {
+            onError?("Couldn't switch camera to \(device.localizedName).")
+        }
+        return switched
+    }
+
+    /// Camera queue only. Drops hardware frame rate to 5 fps while idle (when the camera supports
+    /// it) to save sensor and USB bus power, restoring default capture rate as soon as a hand
+    /// returns. Returns true when hardware rate limiting is active so callers skip redundant
+    /// software frame skipping.
+    @discardableResult
+    func setIdleFrameRateOwned(_ idle: Bool) -> Bool {
+        guard configured, let device = input?.device else {
+            idleFrameRateRequested = false
+            hardwareIdleActive = false
+            return false
+        }
+        guard idle != idleFrameRateRequested else { return hardwareIdleActive }
+        idleFrameRateRequested = idle
+        let targetFps: Double = 5
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if idle {
+                let supportsLowFps = device.activeFormat.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= targetFps && targetFps <= $0.maxFrameRate
+                }
+                if supportsLowFps {
+                    let duration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+                    device.activeVideoMinFrameDuration = duration
+                    device.activeVideoMaxFrameDuration = duration
+                    hardwareIdleActive = true
+                } else {
+                    hardwareIdleActive = false
+                }
+            } else {
+                device.activeVideoMinFrameDuration = .invalid
+                device.activeVideoMaxFrameDuration = .invalid
+                hardwareIdleActive = false
+            }
+        } catch {
+            // Some external/Continuity cameras reject frame-duration locks; software frame skipping runs instead.
+            hardwareIdleActive = false
+        }
+        return hardwareIdleActive
     }
 
     /// Both checks run on the queue, in order. Checking `isRunning` before queueing raced: a stop
     /// right after a start saw "not running yet" and did nothing, leaving the camera on.
     func start() {
         queue.async { [self] in
-            if configured, !session.isRunning { session.startRunning() }
+            wantsRunning = true
+            guard configured, input != nil else { return }
+            _ = setIdleFrameRateOwned(false)
+            if !session.isRunning { session.startRunning() }
         }
     }
 
     func stop() {
         queue.async { [self] in
+            wantsRunning = false
+            _ = setIdleFrameRateOwned(false)
             if session.isRunning { session.stopRunning() }
         }
+    }
+
+    /// Pure decision helper for camera recovery: only restarts capture when the user intends
+    /// tracking to be running and an active input exists.
+    static func shouldRestartSession(wantsRunning: Bool, isRunning: Bool, hasInput: Bool) -> Bool {
+        wantsRunning && !isRunning && hasInput
+    }
+
+    private func restartIfWanted() {
+        if Self.shouldRestartSession(wantsRunning: wantsRunning, isRunning: session.isRunning, hasInput: input != nil) {
+            session.startRunning()
+        }
+    }
+
+    private func handleDisconnected(deviceID disconnectedID: String?, fallback: AVCaptureDevice?) {
+        guard configured, let currentID = input?.device.uniqueID,
+              disconnectedID == nil || disconnectedID == currentID else { return }
+        if let fallback, fallback.uniqueID != currentID, switchDeviceOwned(to: fallback, notify: true) {
+            restartIfWanted()
+        } else {
+            session.beginConfiguration()
+            if let input { session.removeInput(input) }
+            input = nil
+            idleFrameRateRequested = false
+            hardwareIdleActive = false
+            session.commitConfiguration()
+            if wantsRunning {
+                onError?("Camera disconnected. Reconnect a camera to resume tracking.")
+            }
+        }
+    }
+
+    private func handleConnected(candidate: AVCaptureDevice?) {
+        guard configured, let candidate else { return }
+        if input == nil || (preferredDeviceID != nil && candidate.uniqueID == preferredDeviceID && input?.device.uniqueID != preferredDeviceID) {
+            if switchDeviceOwned(to: candidate, notify: true) {
+                restartIfWanted()
+            }
+        }
+    }
+
+    private func installObservers() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil) { [weak self] note in
+            let disconnectedID = (note.object as? AVCaptureDevice)?.uniqueID
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else { return }
+                let fallback = Self.preferredDevice(id: nil)
+                self.queue.async { self.handleDisconnected(deviceID: disconnectedID, fallback: fallback) }
+            }
+        })
+        observers.append(center.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self, self.configured else { return }
+                let desiredID = self.preferredDeviceID
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    let candidate = Self.preferredDevice(id: desiredID)
+                    self?.queue.async { self?.handleConnected(candidate: candidate) }
+                }
+            }
+        })
+        observers.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            let message = error?.localizedDescription ?? "Camera error"
+            self?.queue.async { [weak self] in
+                guard let self, self.configured, self.wantsRunning else { return }
+                self.onError?("Camera error: \(message)")
+                self.restartIfWanted()
+            }
+        })
+        observers.append(center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self, self.wantsRunning else { return }
+                self.onError?("Camera is busy in another app.")
+            }
+        })
+        observers.append(center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                if self.wantsRunning { self.onError?(nil) }
+                self.restartIfWanted()
+            }
+        })
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,

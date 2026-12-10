@@ -21,6 +21,11 @@ final class ConductorDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let existing = SingleInstance.runningOtherInstance() {
+            existing.activate(options: [])
+            NSApp.terminate(nil)
+            return
+        }
         let menuBar = MenuBarController()
         self.menuBar = menuBar
         NSApp.mainMenu = Self.mainMenu(settingsTarget: menuBar)
