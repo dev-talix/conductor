@@ -15,6 +15,7 @@ final class GestureCheckController {
     private var samplingToken: UUID?
     private var sampler: GestureCheck.Sampler?
     private var completion: ((GestureCheck.Report?) -> Void)?
+    private var onApplyReport: ((GestureCheck.Report) -> Int)?
     /// How often the countdown and live reading refresh.
     private static let tick: Duration = .milliseconds(50)
     /// Skipped steps are scored from whatever was collected, which is usually nothing: unseen.
@@ -23,6 +24,7 @@ final class GestureCheckController {
 
     /// nil means the user cancelled or the camera couldn't start.
     func start(engine: Engine, config: GestureRecognizer.Config,
+               onApply: ((GestureCheck.Report) -> Int)? = nil,
                completion: @escaping (GestureCheck.Report?) -> Void) {
         guard !isRunning else {
             completion(nil)
@@ -31,6 +33,7 @@ final class GestureCheckController {
         let runID = UUID()
         self.runID = runID
         self.completion = completion
+        self.onApplyReport = onApply
         self.engine = engine
         let steps = GestureCheck.allSteps(config: config)
         model.reset(total: steps.count)
@@ -121,7 +124,8 @@ final class GestureCheckController {
         if let samplingToken { engine?.stopSampling(samplingToken) }
         samplingToken = nil
         engine = nil
-        if report != nil {
+        if let report {
+            model.completedReport = report
             model.done = true
         } else {
             window?.close()
@@ -129,11 +133,18 @@ final class GestureCheckController {
         completion(report)
     }
 
+    private func applyReport() {
+        guard let report = model.completedReport, let onApplyReport else { return }
+        let count = onApplyReport(report)
+        model.appliedCount = count
+    }
+
     private func open() {
         if window == nil {
             let window = NSWindow(contentViewController: NSHostingController(rootView: CheckView(
                 model: model, onSkip: { [weak self] in self?.model.skipRequested = true },
                 onCancel: { [weak self] in self?.cancel() },
+                onApply: { [weak self] in self?.applyReport() },
                 onClose: { [weak self] in self?.window?.close() })))
             window.title = "Gesture Check"
             window.styleMask = [.titled, .closable]
@@ -172,6 +183,8 @@ private final class CheckModel: ObservableObject {
     @Published var progress = 0.0
     @Published var live: Live?
     @Published var results: [GestureCheck.Result] = []
+    @Published var completedReport: GestureCheck.Report?
+    @Published var appliedCount: Int?
     @Published var done = false
     var skipRequested = false
 
@@ -184,6 +197,8 @@ private final class CheckModel: ObservableObject {
         progress = 0
         live = nil
         results = []
+        completedReport = nil
+        appliedCount = nil
         done = false
         skipRequested = false
     }
@@ -200,6 +215,7 @@ private struct CheckView: View {
     @ObservedObject var model: CheckModel
     let onSkip: () -> Void
     let onCancel: () -> Void
+    let onApply: () -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -251,16 +267,26 @@ private struct CheckView: View {
     }
 
     private var report: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let canApply = model.results.contains { $0.verdict != .unseen && $0.suggestedThreshold != nil }
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Gesture check").font(.title2.weight(.semibold))
-            Text("Clear: reads nearly every time and never at rest. Weak: works most of the time, or rest comes close. Refused: misses more than it hits, or fires at rest. Saved beside the gesture logs; nothing was changed.")
+            Text("Clear: reads nearly every time and never at rest. Weak: works most of the time, or rest comes close. Refused: misses more than it hits, or fires at rest. Apply personalized thresholds below to tune Conductor to your hand.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(model.results, id: \.id) { result in line(result) }
                 }
             }
+            if let applied = model.appliedCount {
+                Text(applied > 0 ? "Applied \(applied) personalized thresholds to Settings." : "No non-overlapping thresholds were found to apply.")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
             HStack {
+                if canApply {
+                    Button("Apply to Settings", action: onApply)
+                        .disabled(model.appliedCount != nil)
+                }
                 Spacer()
                 Button("Close", action: onClose).keyboardShortcut(.defaultAction)
             }

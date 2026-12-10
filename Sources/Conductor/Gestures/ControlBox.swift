@@ -25,9 +25,11 @@ enum ControlBox {
         /// Camera position in global coordinates, and the display it's mounted on.
         var cameraX: CGFloat
         var cameraDisplay: CGRect
+        /// Capture buffer aspect ratio (width / height). Defaults to 4:3 for 640x480 capture.
+        var frameAspect: CGFloat = ControlBox.frameAspect
     }
 
-    /// Width over height of the 640x480 capture.
+    /// Default width over height of the 640x480 capture.
     static let frameAspect: CGFloat = 4.0 / 3.0
     /// Margins keep fingertips and wrist in frame. The bottom needs more room because the wrist
     /// hangs below the pointer, and a hand whose wrist stays out of view is dropped.
@@ -42,7 +44,8 @@ enum ControlBox {
         }
 
         var w = min(input.width, 1)
-        var h = input.matchShape ? w * frameAspect * target.height / target.width : min(input.height, 1)
+        let aspect = input.frameAspect > 0 ? input.frameAspect : frameAspect
+        var h = input.matchShape ? w * aspect * target.height / target.width : min(input.height, 1)
         if input.matchShape {
             // A tall layout (stacked screens) wants a tall box. Shrink both sides to keep the shape.
             let maxH = 1 - topMargin - bottomMargin

@@ -62,6 +62,17 @@ struct TrackingSettingsView: View {
                 .pickerStyle(.radioGroup)
             }
             Section {
+                if preferences.settings.thresholds != TrackingThresholds() {
+                    HStack {
+                        Text("Personalized thresholds from Check Gestures are active.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reset thresholds") {
+                            preferences.settings.thresholds = TrackingThresholds()
+                        }
+                    }
+                }
                 HStack {
                     Spacer()
                     Button("Reset to defaults") { preferences.resetToDefaults() }

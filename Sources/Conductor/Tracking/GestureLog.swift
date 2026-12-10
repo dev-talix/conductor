@@ -75,6 +75,8 @@ final class GestureLog: @unchecked Sendable {
         var warning: String?
         /// Set on frames taken at the power-saving rate, with no hand seen for a minute.
         var idle: Bool?
+        /// Camera frame aspect ratio (width / height) used when measuring the hands on this frame.
+        var aspect: Double?
     }
 
     /// What a recording was made on and with: the first line of every log, and again whenever any
@@ -326,14 +328,16 @@ final class GestureLog: @unchecked Sendable {
     }
 
     static func format(_ raw: RawFrame) -> Frame {
-        Frame(
+        let aspect = (raw.hands.first?.frameAspect ?? raw.primary?.frameAspect).map { Self.round($0) }
+        return Frame(
             time: raw.time, fps: raw.fps, mode: raw.mode, label: raw.label,
             actions: raw.actions.map { String(describing: $0) },
             hands: raw.hands.map(Self.hand), primary: raw.primary.map(Self.measures), face: raw.face.map(Self.face),
             cursor: raw.cursor.map { [Self.round($0.x, places: 1), Self.round($0.y, places: 1)] },
             sinceLastMs: raw.sinceLastMs.map { Self.round($0, places: 1) },
             detectMs: Self.round(raw.detectMs, places: 1), faceMs: raw.faceMs.map { Self.round($0, places: 1) },
-            processMs: Self.round(raw.processMs, places: 1), warning: raw.warning, idle: raw.idle ? true : nil)
+            processMs: Self.round(raw.processMs, places: 1), warning: raw.warning, idle: raw.idle ? true : nil,
+            aspect: aspect)
     }
 
     func setup(_ setup: Setup) {

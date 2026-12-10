@@ -17,7 +17,7 @@ final class SettingsWindowController: NSWindowController {
             ("Displays", "display.2", AnyView(DisplaySettingsView(preferences: preferences, calibrateLook: calibrateLook)), 560),
             ("Gestures", "hand.tap", AnyView(GestureSettingsView(preferences: preferences)), 660),
             ("Hands", "hand.wave", AnyView(HandsSettingsView(preferences: preferences, hotKeyError: hotKeyError)), 720),
-            ("Camera", "web.camera", AnyView(CameraSettingsView(preferences: preferences)), 420),
+            ("Camera", "web.camera", AnyView(CameraSettingsView(preferences: preferences)), 560),
             ("Data", "waveform", AnyView(data), 620),
         ]
         for (title, symbol, view, height) in all {

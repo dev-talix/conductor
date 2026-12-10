@@ -16,6 +16,8 @@ struct WristCarry {
 
     /// Per hand: where the wrist sat from the index knuckle, and when it was last seen.
     private var remembered: [Chirality: (offset: CGVector, seen: TimeInterval)] = [:]
+    /// Track-ID keyed wrist offsets used when `HandIdentityTracker` assigns stable per-hand IDs.
+    private var rememberedByTrack: [Int: (offset: CGVector, seen: TimeInterval)] = [:]
 
     /// The hands with missing wrists put back. A hand with no wrist and nothing fresh to carry is
     /// left out, and so are two hands Vision gave the same side, since their wrists can't be told apart.
@@ -31,6 +33,29 @@ struct WristCarry {
                 return hand
             }
             guard let knuckle = hand[.indexMCP], let memory = remembered[hand.chirality],
+                  time - memory.seen <= Self.longest else { return nil }
+            var carried = hand
+            carried.joints[.wrist] = CGPoint(x: knuckle.x + memory.offset.dx, y: knuckle.y + memory.offset.dy)
+            carried.confidence[.wrist] = 0
+            return carried
+        }
+    }
+
+    /// Track-ID keyed wrist carry: remembers each hand's wrist-to-index-knuckle offset under its
+    /// stable `HandIdentityTracker` track ID so two hands never contaminate each other's wrist even
+    /// if Vision reports the same chirality on both.
+    mutating func restore(_ tracked: [HandIdentityTracker.TrackedHand], at time: TimeInterval) -> [HandPose] {
+        rememberedByTrack = rememberedByTrack.filter { time - $0.value.seen <= Self.longest }
+        return tracked.compactMap { item in
+            let hand = item.pose
+            if let wrist = hand[.wrist] {
+                if item.id > 0, let knuckle = hand[.indexMCP] {
+                    rememberedByTrack[item.id] = (CGVector(dx: wrist.x - knuckle.x, dy: wrist.y - knuckle.y), time)
+                }
+                return hand
+            }
+            guard item.id > 0, let knuckle = hand[.indexMCP],
+                  let memory = rememberedByTrack[item.id],
                   time - memory.seen <= Self.longest else { return nil }
             var carried = hand
             carried.joints[.wrist] = CGPoint(x: knuckle.x + memory.offset.dx, y: knuckle.y + memory.offset.dy)

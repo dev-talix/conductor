@@ -278,7 +278,9 @@ final class Engine: @unchecked Sendable {
             return
         }
         do {
-            try camera.configure(deviceID: preferences.settings.cameraDeviceID)
+            try camera.configure(deviceID: preferences.settings.cameraDeviceID,
+                                 resolution: preferences.settings.cameraResolution,
+                                 preferHighFrameRate: preferences.settings.preferHighFrameRate)
         } catch {
             state.error = "Camera setup failed: \(error)"
             return
@@ -321,6 +323,7 @@ final class Engine: @unchecked Sendable {
         let session = input.start(acceptingFrames: false) { [weak self] token in self?.cameraStalled(token) }
         camera.queue.async { [self] in
             guard input.ownsSession(session) else { return }
+            tracker.reset()
             pipeline.reset()
             lastFace = nil
             previewFace = nil
@@ -492,6 +495,8 @@ final class Engine: @unchecked Sendable {
                                                builtInCamera: device?.deviceType == .builtInWideAngleCamera)
         // No-op unless the camera is running and the choice actually changed (checked on its queue).
         camera.switchDevice(to: device, preferredID: snapshot.cameraDeviceID)
+        camera.applyCaptureSettings(resolution: snapshot.cameraResolution,
+                                    preferHighFrameRate: snapshot.preferHighFrameRate)
         let trusted = Permissions.accessibilityGranted(prompt: promptForAccessibility)
         lastKnownTrusted = trusted
         let setup = GestureLog.Setup(install: logUploader?.installID ?? LogUploader.installID(in: .standard),
@@ -503,6 +508,8 @@ final class Engine: @unchecked Sendable {
             let wasLogging = loggingEnabled
             prefs = snapshot
             displayLayout = layout
+            tracker.configure(dynamicROI: snapshot.dynamicROICrop,
+                              preRecognitionSmoothing: snapshot.preRecognitionSmoothing)
             post(pipeline.apply(snapshot, map: map, displays: bounds,
                                 cameraMount: resolved.map { ($0.x, $0.display.bounds) },
                                 lookDisplays: Dictionary(uniqueKeysWithValues: layout.map { ($0.uuid, $0.bounds) })))
@@ -779,10 +786,13 @@ final class Engine: @unchecked Sendable {
            let luma = TrackingQuality.meanLuma(of: pixels) {
             quality.addBrightness(luma)
         }
+        let frameAspect = HandTracker.aspectRatio(of: buffer)
+        pipeline.setFrameAspect(frameAspect)
+        publishBox()
         // Share one VNImageRequestHandler across hand and face requests on the same frame.
         let visionHandler = VNImageRequestHandler(cmSampleBuffer: buffer, orientation: .up, options: [:])
         let detectStart = CACurrentMediaTime()
-        let hands = tracker.detect(using: visionHandler, at: now)
+        let hands = tracker.detect(using: visionHandler, frameAspect: frameAspect, at: now)
         let detectMs = (CACurrentMediaTime() - detectStart) * 1000
         guard input.isCurrent(inputToken) else { return }
         if lastHandTime == 0 || !hands.isEmpty { lastHandTime = now }
@@ -847,7 +857,7 @@ final class Engine: @unchecked Sendable {
             label: idle ? "Idle: checking for your hand a few times a second" : recognized.label,
             warning: warning, idle: idle, mode: recognized.mode, feedback: recognized.feedback,
             trigger: recognized.trigger, box: pipeline.box, targetName: targetDisplayName,
-            targetDisplayUUID: targetDisplayUUID), token: uiToken)
+            targetDisplayUUID: targetDisplayUUID, cameraAspect: frameAspect), token: uiToken)
     }
 
     /// Camera queue, after detection. Kept separate from Vision so lifecycle tests exercise the
