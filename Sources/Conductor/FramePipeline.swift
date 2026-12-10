@@ -56,6 +56,7 @@ struct FramePipeline {
     /// The rectangle the control box maps onto.
     private(set) var screen: CGRect = .zero
     private var cameraMount: (x: CGFloat, display: CGRect) = (0, .zero)
+    private var frameAspect: CGFloat = ControlBox.frameAspect
     private var inputAllowed = false
     private var wasIdle = true
     private var lastPosted: CGPoint?
@@ -171,6 +172,14 @@ struct FramePipeline {
     mutating func setInputAllowed(_ allowed: Bool) -> [InputCommand] {
         defer { inputAllowed = allowed }
         return inputAllowed && !allowed ? releaseHeld() : []
+    }
+
+    /// Updates the capture frame's aspect ratio (width / height) and re-lays out the automatic
+    /// control box when it changes (for example switching between 4:3 and 16:9 capture).
+    mutating func setFrameAspect(_ aspect: CGFloat) {
+        guard aspect > 0, abs(aspect - frameAspect) > 0.01 else { return }
+        frameAspect = aspect
+        relayoutBox()
     }
 
     /// Lets go of everything held without giving up control: the camera stalled, calibration is
@@ -466,7 +475,8 @@ struct FramePipeline {
             width: prefs.boxWidth * reach, height: prefs.boxHeight * reach, offsetY: prefs.boxOffsetY,
             matchShape: prefs.matchScreenShape, target: screen,
             cameraX: looking ? screen.midX : cameraMount.x,
-            cameraDisplay: looking ? screen : cameraMount.display))
+            cameraDisplay: looking ? screen : cameraMount.display,
+            frameAspect: frameAspect))
     }
 
     /// Which rectangle the control box maps onto. `current` is kept in follow-cursor mode until the

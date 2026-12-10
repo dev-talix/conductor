@@ -10,10 +10,22 @@ struct CameraSettingsView: View {
             Section("Camera") {
                 CameraPicker("Use", preferences: preferences, devices: devices)
                 Caption(summary)
+                Picker("Resolution", selection: $preferences.settings.cameraResolution) {
+                    ForEach(Settings.CameraResolution.allCases) { Text($0.title).tag($0) }
+                }
+                Caption("Standard 640×480 preserves a taller 4:3 vertical view on most webcams so a low wrist stays in frame. HD 1280×720 gives sharper fingertips when sitting further back.")
+                Toggle("Prefer 60 fps when supported", isOn: $preferences.settings.preferHighFrameRate)
+                Caption("Opt-in: lowers pointer and pinch latency on webcams and Continuity Cameras that support 60 fps, using more CPU. Auto-exposure can still slow down in dim rooms.")
+            }
+            Section("Hand tracking") {
+                Toggle("Smooth hand joints before gesture recognition", isOn: $preferences.settings.preRecognitionSmoothing)
+                Caption("Reduces single-frame finger jitter, carries briefly occluded fingertips for two frames, and stabilizes the knuckle pointer during pinches.")
+                Toggle("Dynamic hand crop (ROI)", isOn: $preferences.settings.dynamicROICrop)
+                Caption("Focuses Vision around your tracked hand with periodic full-frame scans for a second hand. Most helpful at HD 720p.")
             }
             Section("Power") {
                 Toggle("Save power when no hand is around", isOn: $preferences.settings.powerSaving)
-                Caption("After a minute without a hand in view, Conductor checks for one a few times a second instead of thirty. It goes back to full speed as soon as your hand appears. The camera stays on either way.")
+                Caption("After a minute without a hand in view, Conductor lowers capture frame rate when supported and checks for a hand only a few times a second. It goes back to full speed as soon as your hand appears.")
             }
             Section("Picture quality") {
                 Caption("If the picture is too dark or Conductor keeps losing track of your hand, the preview and the menu say so. Light from in front of you works best; a bright window behind you makes your hand a silhouette.")

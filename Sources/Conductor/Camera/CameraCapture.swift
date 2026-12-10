@@ -20,6 +20,8 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var wantsRunning = false
     private var input: AVCaptureDeviceInput?
     private var preferredDeviceID: String?
+    private var resolution: Settings.CameraResolution = .standard480p
+    private var preferHighFrameRate = false
     private var idleFrameRateRequested = false
     private var hardwareIdleActive = false
     private var observers: [NSObjectProtocol] = []
@@ -90,7 +92,8 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     /// Configures the capture session on `queue` so session state is never raced across threads.
     /// Resolves `device` on the caller's thread before entering `queue` to avoid stalling frames.
-    func configure(deviceID: String?) throws {
+    func configure(deviceID: String?, resolution: Settings.CameraResolution = .standard480p,
+                   preferHighFrameRate: Bool = false) throws {
         let resolvedDevice = Self.preferredDevice(id: deviceID)
         try queue.sync {
             preferredDeviceID = deviceID
@@ -98,13 +101,14 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 if let resolvedDevice, resolvedDevice.uniqueID != input?.device.uniqueID {
                     _ = switchDeviceOwned(to: resolvedDevice, notify: false)
                 }
+                applyCaptureSettingsOwned(resolution: resolution, preferHighFrameRate: preferHighFrameRate)
                 return
             }
             guard let device = resolvedDevice else { throw SetupError.noCamera }
+            self.resolution = resolution
+            self.preferHighFrameRate = preferHighFrameRate
             session.beginConfiguration()
             defer { session.commitConfiguration() }
-            // 640x480 is plenty for hand pose and keeps Vision well under a frame budget at 30 fps.
-            session.sessionPreset = .vga640x480
 
             let deviceInput = try AVCaptureDeviceInput(device: device)
             guard session.canAddInput(deviceInput) else { throw SetupError.cannotAddInput }
@@ -119,6 +123,9 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 throw SetupError.cannotAddOutput
             }
             session.addOutput(output)
+            // Negotiate preset AFTER adding input and output so canSetSessionPreset checks the
+            // actual camera's capabilities instead of failing input attachment on VGA-only cameras.
+            reconcileSessionPresetLocked(for: resolution)
             guard let format = Self.preferredPixelFormat(from: output.availableVideoPixelFormatTypes,
                                                          useBGRAForBenchmark: useBGRAForBenchmark) else {
                 session.removeOutput(output)
@@ -128,7 +135,88 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             }
             output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
             setPixelFormat(format)
+            configureActiveDeviceOwned(device, preferHighFrameRate: preferHighFrameRate)
             configured = true
+        }
+    }
+
+    static func sessionPreset(for resolution: Settings.CameraResolution) -> AVCaptureSession.Preset {
+        switch resolution {
+        case .standard480p: return .vga640x480
+        case .hd720p: return .hd1280x720
+        }
+    }
+
+    /// Updates capture resolution and high-frame-rate preference while running.
+    func applyCaptureSettings(resolution: Settings.CameraResolution, preferHighFrameRate: Bool) {
+        queue.async { [self] in
+            applyCaptureSettingsOwned(resolution: resolution, preferHighFrameRate: preferHighFrameRate)
+        }
+    }
+
+    /// Reconciles `session.sessionPreset` to match `resolution` (falling back to 640×480 when HD
+    /// is unsupported). Call inside `session.beginConfiguration() / commitConfiguration()`.
+    private func reconcileSessionPresetLocked(for resolution: Settings.CameraResolution) {
+        let targetPreset = Self.sessionPreset(for: resolution)
+        if session.sessionPreset != targetPreset, session.canSetSessionPreset(targetPreset) {
+            session.sessionPreset = targetPreset
+        } else if !session.canSetSessionPreset(targetPreset),
+                  session.sessionPreset != .vga640x480,
+                  session.canSetSessionPreset(.vga640x480) {
+            session.sessionPreset = .vga640x480
+        }
+    }
+
+    private func applyCaptureSettingsOwned(resolution: Settings.CameraResolution, preferHighFrameRate: Bool) {
+        let targetPreset = Self.sessionPreset(for: resolution)
+        let settingsChanged = self.resolution != resolution || self.preferHighFrameRate != preferHighFrameRate
+        let presetMismatch = session.sessionPreset != targetPreset && session.canSetSessionPreset(targetPreset)
+        self.resolution = resolution
+        self.preferHighFrameRate = preferHighFrameRate
+        guard configured, settingsChanged || presetMismatch else { return }
+        if session.sessionPreset != targetPreset {
+            session.beginConfiguration()
+            reconcileSessionPresetLocked(for: resolution)
+            session.commitConfiguration()
+        }
+        if let device = input?.device, !idleFrameRateRequested {
+            configureActiveDeviceOwned(device, preferHighFrameRate: preferHighFrameRate)
+        }
+    }
+
+    /// Applies the active frame-rate ceiling while leaving `activeVideoMaxFrameDuration` at
+    /// `.invalid` so auto-exposure can still slow shutter speed in dim lighting.
+    private func applyActiveFrameRateLocked(_ device: AVCaptureDevice, preferHighFrameRate: Bool) {
+        if preferHighFrameRate {
+            let targetFps: Double = 60
+            let supports60 = device.activeFormat.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= targetFps && targetFps <= $0.maxFrameRate
+            }
+            if supports60 {
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+                device.activeVideoMaxFrameDuration = .invalid
+                return
+            }
+        }
+        device.activeVideoMinFrameDuration = .invalid
+        device.activeVideoMaxFrameDuration = .invalid
+    }
+
+    /// Negotiates up to 60 fps when supported (without capping low-light auto-exposure) and ensures
+    /// continuous auto-exposure and auto-focus stay active where supported on macOS.
+    private func configureActiveDeviceOwned(_ device: AVCaptureDevice, preferHighFrameRate: Bool) {
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            applyActiveFrameRateLocked(device, preferHighFrameRate: preferHighFrameRate)
+        } catch {
+            // Device refused lock; keep default capture settings.
         }
     }
 
@@ -157,6 +245,7 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         var switched = false
         if session.canAddInput(newInput) {
             session.addInput(newInput)
+            reconcileSessionPresetLocked(for: resolution)
             if let format = Self.preferredPixelFormat(from: output.availableVideoPixelFormatTypes,
                                                       useBGRAForBenchmark: useBGRAForBenchmark) {
                 output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
@@ -174,6 +263,9 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
         session.commitConfiguration()
         if switched {
+            if let device = input?.device {
+                configureActiveDeviceOwned(device, preferHighFrameRate: preferHighFrameRate)
+            }
             onError?(nil)
             if notify { onDeviceChanged?(input?.device) }
         } else {
@@ -212,9 +304,8 @@ final class CameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                     hardwareIdleActive = false
                 }
             } else {
-                device.activeVideoMinFrameDuration = .invalid
-                device.activeVideoMaxFrameDuration = .invalid
                 hardwareIdleActive = false
+                applyActiveFrameRateLocked(device, preferHighFrameRate: preferHighFrameRate)
             }
         } catch {
             // Some external/Continuity cameras reject frame-duration locks; software frame skipping runs instead.

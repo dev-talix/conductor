@@ -61,7 +61,7 @@ struct PreviewView: View {
             .padding(10)
         }
         .frame(minWidth: 480, minHeight: 360)
-        .aspectRatio(4.0 / 3.0, contentMode: .fit)
+        .aspectRatio(state.cameraAspect, contentMode: .fit)
     }
 
     private var boxCaption: String {
@@ -129,7 +129,8 @@ private struct GesturePanel: View {
     /// For a pinch: 0 with the fingertip at release distance or further, 1 at engage or closer.
     private func closeness(of trigger: Trigger, in hand: HandPose?) -> Double? {
         guard let tip = trigger.fingertip, let hand, let distance = hand.normalizedDistance(.thumbTip, tip) else { return nil }
-        let engage = preferences.settings.pinchEngage, release = preferences.settings.pinchRelease
+        let engage = Double(preferences.settings.thresholds.pinchEngage(for: trigger, fallback: CGFloat(preferences.settings.pinchEngage)))
+        let release = Double(preferences.settings.thresholds.pinchRelease(for: trigger, fallback: CGFloat(preferences.settings.pinchRelease)))
         guard release > engage else { return nil }
         return ((release - Double(distance)) / (release - engage)).clamped(to: 0...1)
     }

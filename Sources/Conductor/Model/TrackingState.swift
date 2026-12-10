@@ -31,6 +31,8 @@ final class TrackingState: ObservableObject {
     }
     /// The control box the pipeline is using, in view space (see ControlBox).
     @Published var controlBox = CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.5)
+    /// Live capture frame aspect ratio (width / height) so Preview matches 4:3 and 16:9 cameras.
+    @Published var cameraAspect: CGFloat = 4.0 / 3.0
     @Published var mode: GestureRecognizer.Mode = .idle
     @Published var feedback = GestureRecognizer.Feedback()
     /// The trigger held or forming, for the preview's gesture panel.

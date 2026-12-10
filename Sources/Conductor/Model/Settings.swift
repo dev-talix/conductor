@@ -49,6 +49,14 @@ struct Settings: Codable, Equatable, Sendable {
     var scrollStyle = ScrollStyle.lever
     /// Nil means automatic: see CameraCapture.preferredDevice.
     var cameraDeviceID: String?
+    /// Capture resolution: 480p preserves wider vertical FOV on 4:3 sensors; 720p improves finger detail.
+    var cameraResolution = CameraResolution.standard480p
+    /// Opt-in: negotiate up to 60 fps when supported by the selected camera and resolution.
+    var preferHighFrameRate = false
+    /// Focus Vision's hand detector on a padded crop around tracked hands (recommended at 720p).
+    var dynamicROICrop = false
+    /// Apply lightweight temporal smoothing and 2-frame occluded tip carry before gesture recognition.
+    var preRecognitionSmoothing = true
     var powerSaving = true
     /// A box measured by calibration, in Vision space. Overrides the automatic layout when set.
     var calibratedBox: CGRect?
@@ -169,6 +177,20 @@ struct Settings: Codable, Equatable, Sendable {
         case travel
         var id: String { rawValue }
         var title: String { self == .lever ? "Hold your hand off centre" : "Move your hand" }
+    }
+
+    /// Capture resolution preset. 480p is default because many webcams crop vertical FOV in 16:9.
+    enum CameraResolution: String, CaseIterable, Identifiable, Codable, Sendable {
+        case standard480p
+        case hd720p
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .standard480p: return "Standard (640×480, taller view)"
+            case .hd720p: return "HD (1280×720, sharper fingers)"
+            }
+        }
     }
 
     /// Which hand drives the cursor when two are visible.

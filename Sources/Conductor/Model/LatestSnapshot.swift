@@ -60,6 +60,7 @@ struct TrackingSnapshot {
     var box: CGRect
     var targetName: String?
     var targetDisplayUUID: String? = nil
+    var cameraAspect: CGFloat? = nil
 
     @MainActor
     func publish(to state: TrackingState) {
@@ -76,5 +77,6 @@ struct TrackingSnapshot {
         if state.controlBox != box { state.controlBox = box }
         if state.targetDisplayName != targetName { state.targetDisplayName = targetName }
         if state.targetDisplayUUID != targetDisplayUUID { state.targetDisplayUUID = targetDisplayUUID }
+        if let cameraAspect, abs(state.cameraAspect - cameraAspect) > 0.01 { state.cameraAspect = cameraAspect }
     }
 }
