@@ -50,7 +50,7 @@ enum GestureCheck {
             if hand == nil, other == nil { return nil }
             switch trigger {
             case nil:
-                return (primary, .readyPose(primary))
+                return (primary, .readyPose(primary, config: config))
             case .swipeLeft?, .swipeRight?:
                 // A flick is made in the two-finger pose. Its travel is measured over time by the Sampler.
                 return (primary, .of(.twoFingers, primary: primary, other: other, config: config))
@@ -80,14 +80,14 @@ enum GestureCheck {
             id: "\(hand.rawValue)-readyPose", hand: hand, trigger: nil, title: "Open hand (ready pose)",
             make: "Hold your hand flat and open, fingers apart, thumb out.",
             rest: "Let the hand go loose: fingers relaxed, thumb resting against the hand.",
-            measure: .value(threshold: HandPose.openHandThumbOut, lowerIsMade: false), config: config))
+            measure: .value(threshold: Double(config.openHandThumbOut), lowerIsMade: false), config: config))
         for trigger in Trigger.pinches {
             let finger = ["index", "middle", "ring", "little"][Trigger.pinches.firstIndex(of: trigger)!]
             steps.append(Step(
                 id: "\(hand.rawValue)-\(trigger.rawValue)", hand: hand, trigger: trigger, title: trigger.title,
                 make: "Touch your thumb to your \(finger) fingertip and hold it there.",
                 rest: "Open the hand, fingers relaxed.",
-                measure: .value(threshold: config.pinchEngage, lowerIsMade: true), config: config))
+                measure: .value(threshold: Double(config.effectivePinchEngage(for: trigger)), lowerIsMade: true), config: config))
         }
         steps.append(Step(
             id: "\(hand.rawValue)-fist", hand: hand, trigger: .fist, title: Trigger.fist.title,
@@ -113,7 +113,7 @@ enum GestureCheck {
             id: "\(hand.rawValue)-indexPoint", hand: hand, trigger: .indexPoint, title: Trigger.indexPoint.title,
             make: "Point your index finger up, thumb out, the other fingers curled.",
             rest: "Point with your index finger, thumb resting on the curled fingers.",
-            measure: .value(threshold: HandPose.pointingThumbOut, lowerIsMade: false), config: config))
+            measure: .value(threshold: Double(config.pointingThumbOut), lowerIsMade: false), config: config))
         return steps
     }
 

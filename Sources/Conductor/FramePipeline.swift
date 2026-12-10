@@ -351,7 +351,8 @@ struct FramePipeline {
         let tookControl = recognized.events.contains(.tookControl) || (!prefs.requireReadyPose && reacquired)
         guard tookControl, openHandScales.count >= Self.reachSamples / 3 else { return }
         let median = openHandScales.sorted()[openHandScales.count / 2]
-        let next = (median / Self.referenceHandScale).clamped(to: Self.reachRange)
+        let refScale = CGFloat(prefs.thresholds.referenceHandScale)
+        let next = (median / refScale).clamped(to: Self.reachRange)
         guard next != reach else { return }
         reach = next
         relayoutBox()
