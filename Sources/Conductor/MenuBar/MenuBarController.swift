@@ -19,6 +19,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     private var cursorRing: CursorRing?
     private var handMap: HandMap?
     private var cues: Cues?
+    private var physicalInputMonitor: PhysicalInputMonitor?
     private let lookCalibration = LookCalibrationController()
     private let gestureCheck = GestureCheckController()
     private let updates = UpdateController()
@@ -37,9 +38,20 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
         statusItem.menu = buildMenu()
         statusItem.menu?.delegate = self
 
-        cursorRing = CursorRing(state: state, preferences: preferences)
+        let ring = CursorRing(state: state, preferences: preferences)
+        cursorRing = ring
+        engine.setOnCursorMoved { [weak ring] point in
+            guard let ring, ring.isShowing else { return }
+            DispatchQueue.main.async { [weak ring] in
+                ring?.followGlide(cgPoint: point)
+            }
+        }
         handMap = HandMap(state: state, preferences: preferences)
         cues = Cues(state: state, preferences: preferences)
+        let monitor = PhysicalInputMonitor { [weak self] kind in
+            self?.engine.notePhysicalInput(kind)
+        }
+        physicalInputMonitor = monitor
         registerHotKey(preferences.settings.toggleHotKey)
 
         // Push preference edits to the camera queue, debounced so slider drags don't flood it.
@@ -64,7 +76,14 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
             .sink { [weak self] _ in self?.engine.refreshFromMainActor() }
             .store(in: &cancellables)
         state.$isRunning
-            .sink { [weak self] running in self?.updateIcon(running: running) }
+            .sink { [weak self] running in
+                self?.updateIcon(running: running)
+                if running {
+                    self?.physicalInputMonitor?.start()
+                } else {
+                    self?.physicalInputMonitor?.stop()
+                }
+            }
             .store(in: &cancellables)
 
         installSystemPowerObservers()
@@ -412,6 +431,8 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate {
     }
 
     func shutdown() {
+        physicalInputMonitor?.stop()
+        engine.setOnCursorMoved(nil)
         engine.shutdown()
     }
 }

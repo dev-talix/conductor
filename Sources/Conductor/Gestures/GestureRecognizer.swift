@@ -317,6 +317,34 @@ struct GestureRecognizer {
         return deactivate(at: -1, asClick: false)
     }
 
+    /// Clears active holds, pending pinch/cross/pointing timers, and (when Ready Pose is required)
+    /// hands back control so physical mouse/keyboard input never collides with half-formed gestures
+    /// or causes the cursor to jump back on resume. Preserves explicit user pause state.
+    mutating func yieldToPhysicalInput() -> [Action] {
+        let actions = deactivate(at: -1, asClick: false)
+        pinchSince = nil
+        twoFingersHeld = false
+        posedFrames = 0
+        unposedFrames = 0
+        resetSwipe()
+        readyStart = nil
+        readyAnchor = nil
+        dwellAnchor = nil
+        dwellRearm = true
+        crossed = false
+        crossedSince = nil
+        uncrossedFrames = 0
+        crossDropped = 0
+        lastCrossTime = nil
+        pointingSince = nil
+        neutral = nil
+        fistSince = nil
+        if config.requireReadyPose {
+            hasControl = false
+        }
+        return actions
+    }
+
     mutating func update(hands: [HandPose], at time: TimeInterval) -> Output {
         events.removeAll()
         guard let primary = Self.primaryHand(hands, prefer: config.mainHand) else {

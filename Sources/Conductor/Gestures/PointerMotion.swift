@@ -50,6 +50,13 @@ struct PrecisionPointer {
 
     mutating func reset() { last = nil }
 
+    /// Anchors the pointer at `liveCursor` for the current hand position so resuming after a
+    /// physical mouse move never snaps the cursor away from where the user left it.
+    mutating func anchor(cursor liveCursor: CGPoint, hand: CGPoint, at time: TimeInterval) {
+        cursor = liveCursor
+        last = (hand, time)
+    }
+
     /// Cursor position for a new normalized hand position, Vision space. The first sample after a
     /// reset lands exactly where the hand maps, so bringing the hand back into view re-syncs.
     /// With `slowGain` at 1 this is plain absolute mapping.

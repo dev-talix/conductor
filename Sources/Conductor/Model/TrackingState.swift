@@ -11,6 +11,8 @@ final class TrackingState: ObservableObject {
     @Published var face: FacePose?
     /// Name of the display the control box currently maps onto, in modes where that can change.
     @Published var targetDisplayName: String?
+    /// Stable display UUID for every single-display mode (main, followCursor, lookedAt).
+    @Published var targetDisplayUUID: String?
     @Published var gestureLabel: String = "No hand"
     @Published var isRunning = false
     @Published var fps: Double = 0

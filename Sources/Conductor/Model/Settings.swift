@@ -35,6 +35,12 @@ struct Settings: Codable, Equatable, Sendable {
     var startTrackingOnLaunch = false
     /// Global shortcut that toggles tracking on or off from any app.
     var toggleHotKey = HotKey.defaultShortcut
+    /// Yield hand pointer control briefly whenever the user moves a physical mouse/trackpad or types.
+    var yieldToPhysicalInput = true
+    /// Also yield briefly when typing on a physical keyboard.
+    var yieldOnTyping = true
+    /// Seconds to yield hand control after physical mouse/trackpad or keyboard input.
+    var physicalYieldSeconds = 2.5
     var pointerMode = PointerMode.absolute
     var trackpadSpeed = 1.0
     /// How far slow moves carry the cursor in the absolute mode, as a fraction. 1 turns it off.

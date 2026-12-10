@@ -21,6 +21,11 @@ final class InputScheduler: @unchecked Sendable {
     private var glideTimer: DispatchSourceTimer?
     private var watchdog: DispatchSourceTimer?
     private var onStall: ((UInt64) -> Void)?
+    /// Called on `queue` whenever a cursor position is sent to the sink (at 120 Hz during glide),
+    /// allowing overlays like `CursorRing` to stay locked to the cursor instead of trailing at 30 Hz.
+    private var onCursorMoved: ((CGPoint) -> Void)?
+    /// Rejects stale frames that started before a physical-input yield interrupted an in-flight drag.
+    private var yieldCutoffFrameTime: TimeInterval = -.infinity
     private var lastTick: TimeInterval?
     private var tickTotal: TimeInterval = 0
     private var tickMax: TimeInterval = 0
@@ -48,6 +53,7 @@ final class InputScheduler: @unchecked Sendable {
             running = true
             stalled = false
             sampling = false
+            yieldCutoffFrameTime = -.infinity
             self.acceptingFrames = false
             self.onStall = onStall
             if acceptingFrames { armOwned() }
@@ -131,6 +137,7 @@ final class InputScheduler: @unchecked Sendable {
                 completion: (() -> Void)? = nil) {
         queue.async { [self] in
             guard running, acceptingFrames, !stalled, !sampling, token == nil || token == generation else { return }
+            if let frameTime, frameTime <= yieldCutoffFrameTime { return }
             if let frameTime, !commands.isEmpty {
                 let latency = max(0, clock() - frameTime)
                 latencyTotal += latency
@@ -162,6 +169,22 @@ final class InputScheduler: @unchecked Sendable {
             tickCount = 0; tickTotal = 0; tickMax = 0
             latencyCount = 0; latencyTotal = 0; latencyMax = 0
             return note
+        }
+    }
+
+    func setOnCursorMoved(_ handler: ((CGPoint) -> Void)?) {
+        queue.async { [self] in onCursorMoved = handler }
+    }
+
+    /// Immediately stops any in-flight cursor glide, drops commands from frames that started at or
+    /// before `cutoffTime`, and releases held buttons/keys directly on the input queue without
+    /// waiting behind camera/Vision work.
+    func yieldImmediately(at cutoffTime: TimeInterval, release: Bool = true) {
+        queue.async { [self] in
+            guard running else { return }
+            yieldCutoffFrameTime = max(yieldCutoffFrameTime, cutoffTime)
+            stopGlide()
+            if release { sink.send(.releaseAll) }
         }
     }
 
@@ -202,7 +225,10 @@ final class InputScheduler: @unchecked Sendable {
             tickCount += 1
         }
         lastTick = now
-        if let point = glide.position(at: now) { sink.send(.move(point)) }
+        if let point = glide.position(at: now) {
+            sink.send(.move(point))
+            onCursorMoved?(point)
+        }
         if !glide.isGliding { stopGlide(preservingCadence: true) }
     }
 
